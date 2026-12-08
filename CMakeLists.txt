@@ -14,6 +14,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(CTest)
+set(CMAKE_INSTALL_DOCDIR "share/doc/tastra" CACHE PATH "Documentation directory")
 include(GNUInstallDirs)
 
 find_package(Qt6 REQUIRED COMPONENTS Core DBus Gui Qml Quick Test WaylandClient)
