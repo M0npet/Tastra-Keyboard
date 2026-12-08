@@ -33,3 +33,41 @@ jobs:
       - name: QML warnings and failed tests on this Qt version
         if: always()
         run: python3 scripts/ci-qml-warnings.py ctest.log
+
+  # The AUR package (packaging/aur/tastra-git) builds, passes its tests and
+  # installs from this very commit; the package file is kept as an artifact
+  # (sudo pacman -U tastra-git-*.pkg.tar.zst).
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install packaging tools and dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git base-devel cmake ninja namcap \
+            qt6-base qt6-declarative qt6-wayland qt6-svg qt6-multimedia \
+            wayland wayland-protocols libxkbcommon hunspell ttf-dejavu
+          useradd -m builder
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: makepkg
+        run: |
+          chown -R builder "$GITHUB_WORKSPACE"
+          mkdir /pkg && cp packaging/aur/tastra-git/PKGBUILD /pkg/
+          sed -i "s|^source=.*|source=(\"\$pkgname::git+file://$GITHUB_WORKSPACE#commit=$GITHUB_SHA\")|" /pkg/PKGBUILD
+          chown -R builder /pkg
+          cd /pkg
+          su builder -c 'git config --global --add safe.directory "*" && makepkg --noconfirm && makepkg --printsrcinfo > .SRCINFO'
+          cat .SRCINFO
+          namcap PKGBUILD tastra-git-*.pkg.tar.zst || true
+      - name: Install the package and check its files
+        run: |
+          pacman -U --noconfirm /pkg/tastra-git-*.pkg.tar.zst
+          pacman -Ql tastra-git
+          test -x /usr/bin/tastra
+          test -f /usr/share/applications/io.github.m0npet.Tastra.desktop
+          tastra-dictionaries --status || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tastra-git-package
+          path: /pkg/tastra-git-*.pkg.tar.zst

@@ -2005,3 +2005,22 @@ valid word (2000 frequent, ~700 rare) is changed: 0 throughout.
   through ten); a client's language hint switches only to languages that
   are on.
 - Checks: 23/23, ASan + UBSan 23/23; the Hunspell test locally 20/20.
+
+## 2026-12-08 — 0.7.20 pacman package
+
+- MK asked how to install with yay or pacman. The official repositories need
+  an Arch package maintainer to adopt the program; the AUR is open to anyone
+  with an account and an SSH key (AUR submission guidelines: push PKGBUILD +
+  .SRCINFO to ssh://aur@aur.archlinux.org/<pkgbase>.git, branch master). No
+  package named tastra was found there.
+- Added `tastra-git` (builds main; no release tags exist yet for a versioned
+  `tastra` package). pkgver = CMake version + commit count + hash. The
+  binary carries its data, so the package is the binary, the desktop file,
+  two helpers and the docs. The ~/.local helpers (update, rollback,
+  uninstall) are not packaged: pacman does that job.
+- Qt private API: the package must be rebuilt after a Qt upgrade; said in
+  the PKGBUILD and packaging/aur/README.md.
+- Voice: built in only when whisper.cpp is present at build time (not a
+  declared dependency).
+- Not run locally (no Arch here): the CI job `package` runs makepkg with the
+  test suite, namcap, and installs the result.

@@ -1,0 +1,57 @@
+# Maintainer: Monpet <108492495+M0npet@users.noreply.github.com>
+#
+# Tastra from the main branch. The keyboard uses Qt's private Wayland
+# classes, so rebuild this package after an upgrade that brings a new Qt
+# (yay -S --rebuild tastra-git).
+#
+# Offline voice input is built in when whisper.cpp is installed at build
+# time (then it is needed at run time too); see tastra-voice-setup.
+
+pkgname=tastra-git
+pkgver=0.7.20.r0.g0000000
+pkgrel=1
+pkgdesc='Gboard-style offline on-screen keyboard for KDE Plasma 6 on Wayland'
+arch=('x86_64' 'aarch64')
+url='https://github.com/M0npet/Tastra-Keyboard'
+license=('GPL-3.0-or-later')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'qt6-svg' 'qt6-multimedia'
+         'hunspell' 'wayland' 'libxkbcommon')
+makedepends=('git' 'cmake' 'ninja' 'wayland-protocols')
+checkdepends=('ttf-dejavu')
+optdepends=('hunspell-en_us: English autocorrect'
+            'hunspell-de: German autocorrect'
+            'hunspell-ru: Russian autocorrect'
+            'hunspell-es_es: Spanish autocorrect'
+            'hunspell-fr-comprehensive: French autocorrect'
+            'hunspell-it: Italian autocorrect'
+            'hunspell-pl: Polish autocorrect'
+            'hunspell-nl: Dutch autocorrect'
+            'curl: tastra-dictionaries (Ukrainian, Portuguese) and tastra-voice-setup downloads')
+provides=('tastra')
+conflicts=('tastra')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$pkgname"
+    printf '%s.r%s.g%s' \
+        "$(sed -n 's/^ *VERSION \([0-9.]*\)$/\1/p' CMakeLists.txt | head -n1)" \
+        "$(git rev-list --count HEAD)" \
+        "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+    cmake -S "$pkgname" -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=None \
+        -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build build
+}
+
+check() {
+    QT_QPA_PLATFORM=offscreen QT_QPA_OFFSCREEN_NO_GLX=1 LANGUAGE=en LC_ALL=C.UTF-8 \
+        ctest --test-dir build --output-on-failure --no-tests=error
+}
+
+package() {
+    DESTDIR="$pkgdir" cmake --install build
+}

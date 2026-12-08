@@ -4,6 +4,11 @@ Version numbers were reset on 2026-10-05: the project is about half-way to a
 finished keyboard, so the builds that were numbered 0.5.0–1.4.0 are now the
 internal builds 0.4.1–0.4.13, and the current state is 0.5.0.
 
+## 0.7.20
+- A pacman package: `packaging/aur/tastra-git` (PKGBUILD for the AUR) and
+  `cmake --install` rules for a system-wide install. CI builds, tests and
+  installs the package on Arch for every push and keeps the package file.
+
 ## 0.7.19
 - Six more languages: Spanish, French, Italian, Portuguese, Polish and Dutch,
   turned on in Settings → Languages (English, German, Ukrainian and Russian

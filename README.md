@@ -6,7 +6,7 @@ Electron or browser engine), fully offline, light on memory. English, German,
 Ukrainian and Russian; Spanish, French, Italian, Portuguese, Polish and Dutch
 can be turned on in Settings → Languages. GPL-3.0-or-later (see `COPYING`).
 
-Status: **0.7.19, in development**. Version 1.0 means everything Gboard
+Status: **0.7.20, in development**. Version 1.0 means everything Gboard
 does, as far as it can be done offline on KWin; what is done and what is
 missing is listed in `docs/GBOARD-PARITY.md`. Checking on the device:
 `docs/TEST-PLAN.md` (a short first test in Russian: `docs/FIRST-TEST.ru.md`).
@@ -24,6 +24,10 @@ On Arch Linux:
     git clone https://github.com/M0npet/Tastra-Keyboard.git ~/.local/src/tastra
     ~/.local/src/tastra/scripts/tastra-install.sh
     kcmshell6 kcm_virtualkeyboard      # None -> Apply -> Tastra -> Apply
+
+As a pacman package instead (`/usr/bin/tastra`; `makepkg -si` in
+`packaging/aur/tastra-git`, or `yay -S tastra-git` once it is published on
+the AUR): see `packaging/aur/README.md`.
 
 The installer runs a static check, a fresh Release build and the full test
 suite (about a minute), and installs into `~/.local` only when everything is

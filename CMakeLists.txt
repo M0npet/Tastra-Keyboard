@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     Tastra
-    VERSION 0.7.19
+    VERSION 0.7.20
     DESCRIPTION "Privacy-first customizable virtual keyboard for Wayland"
     LANGUAGES C CXX
 )
@@ -14,6 +14,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(CTest)
+include(GNUInstallDirs)
 
 find_package(Qt6 REQUIRED COMPONENTS Core DBus Gui Qml Quick Test WaylandClient)
 # Qt >= 6.9 ships private modules as separate CMake packages (Arch: Qt 6.11).
@@ -610,3 +611,17 @@ if(BUILD_TESTING)
     set_property(TEST ${TASTRA_ALL_TESTS} APPEND PROPERTY ENVIRONMENT
         "LANGUAGE=en" "LC_ALL=C.UTF-8" "QT_QPA_OFFSCREEN_NO_GLX=1")
 endif()
+
+# System-wide install, for distribution packages (packaging/aur). The
+# per-user install into ~/.local is scripts/tastra-install.sh. The word
+# lists, sounds and QML are inside the binary.
+install(TARGETS tastra RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES data/io.github.m0npet.Tastra.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+install(PROGRAMS scripts/tastra-dictionaries.sh DESTINATION "${CMAKE_INSTALL_BINDIR}" RENAME tastra-dictionaries)
+install(PROGRAMS scripts/tastra-voice-setup.sh DESTINATION "${CMAKE_INSTALL_BINDIR}" RENAME tastra-voice-setup)
+install(FILES README.md CHANGELOG.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES COPYING DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/tastra")
+foreach(set bigrams blocklist emoji frequency)
+    install(FILES "data/${set}/ATTRIBUTION.md" DESTINATION "${CMAKE_INSTALL_DOCDIR}" RENAME "ATTRIBUTION-${set}.md")
+endforeach()
+install(FILES protocols/README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}" RENAME ATTRIBUTION-protocols.md)
