@@ -8,7 +8,7 @@
 # time (then it is needed at run time too); see tastra-voice-setup.
 
 pkgname=tastra-git
-pkgver=0.7.20.r0.g0000000
+pkgver=0.7.21.r0.g0000000
 pkgrel=1
 pkgdesc='Gboard-style offline on-screen keyboard for KDE Plasma 6 on Wayland'
 arch=('x86_64' 'aarch64')

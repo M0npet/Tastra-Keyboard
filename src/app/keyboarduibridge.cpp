@@ -64,6 +64,7 @@ KeyboardUiBridge::KeyboardUiBridge(
     m_model.setLanguage(settings.value(QStringLiteral("language"), QStringLiteral("en")).toString());
     m_morseCharacterTimeout = qBound(0, settings.value(QStringLiteral("morseCharacterTimeout"), 800).toInt(), 5000);
     m_morseWordTimeout = qBound(0, settings.value(QStringLiteral("morseWordTimeout"), 0).toInt(), 5000);
+    m_morseKeyRepeat = settings.value(QStringLiteral("morseKeyRepeat"), false).toBool();
     m_morseCharacterTimer.setSingleShot(true);
     m_morseWordTimer.setSingleShot(true);
     connect(&m_morseCharacterTimer, &QTimer::timeout, this, [this] { sendMorse(); });
@@ -1484,6 +1485,14 @@ void KeyboardUiBridge::cycleMorseCharacterTimeout()
     static const QList<int> steps = {500, 800, 1200, 2000, 0};
     const qsizetype at = steps.indexOf(m_morseCharacterTimeout);
     setMorseTimeouts(steps.at(at < 0 ? 1 : (at + 1) % steps.size()), m_morseWordTimeout);
+}
+
+void KeyboardUiBridge::setMorseKeyRepeat(bool enabled)
+{
+    if (m_morseKeyRepeat == enabled) return;
+    m_morseKeyRepeat = enabled;
+    persistPreference(QStringLiteral("morseKeyRepeat"), enabled);
+    Q_EMIT typingPreferencesChanged();
 }
 
 void KeyboardUiBridge::cycleMorseWordTimeout()

@@ -71,9 +71,9 @@ offline alternative is named where one exists).
 | Field types: number pad, phone, e-mail `@` `.com`, URL | ✅ |
 | Layout choice per language (QWERTY, QWERTZ, AZERTY, Dvorak, Colemak, PC) | ✅ 0.7.14 for English (QWERTY, QWERTZ, AZERTY, Dvorak, Colemak) and German (QWERTZ, QWERTY); PC layout ❌; Russian and Ukrainian have ЙЦУКЕН (and Morse) only |
 | Show emoji switch key / language switch key | ✅ 0.7.14 (one or the other next to the comma, as on Gboard) |
-| Morse code layout | ✅ 0.7.17 (English, German, Russian, Ukrainian; character and word timeout; the strip shows what the code can still become); key repeat on hold ❌ |
+| Morse code layout | ✅ 0.7.17 (English, German, Russian, Ukrainian; character and word timeout; the strip shows what the code can still become; key repeat on hold 0.7.21) |
 | Handwriting layout | ❌ no light offline recogniser chosen yet |
-| More languages | 🟡 10 of Gboard's hundreds: en, de, ru, uk, and since 0.7.19 es, fr, it, pt, pl, nl (word lists, word pairs, emoji names, offensive-word lists, Gboard's layouts and accents; Hunspell for autocorrect); voice commands in en/de/ru/uk only |
+| More languages | 🟡 10 of Gboard's hundreds: en, de, ru, uk, and since 0.7.19 es, fr, it, pt, pl, nl (word lists, word pairs, emoji names, offensive-word lists, Gboard's layouts and accents; Hunspell for autocorrect; voice commands in all ten since 0.7.21, "spell X as" in English and German only) |
 
 ## Panels
 
@@ -96,7 +96,7 @@ offline alternative is named where one exists).
 |---|---|
 | Voice typing | ✅ optional, offline (whisper.cpp) |
 | Voice commands: "delete last word", "clear", "clear all", "send", "new line", "undo", emoji by voice, spoken punctuation | ✅ 0.7.14 in en/de/ru/uk (offline, on the recognised text); "stop" is not needed: recording ends with the mic key |
-| Detailed voice edits: "change X to Y", "delete X", "insert X before Y / at the end", "spell X as …", "capitalize X"; "next" (next field) | ✅ 0.7.18 in en/de/ru/uk (Gboard: English US, Pixel 8+), on the text before the cursor |
+| Detailed voice edits: "change X to Y", "delete X", "insert X before Y / at the end", "spell X as …", "capitalize X"; "next" (next field) | ✅ 0.7.18 in en/de/ru/uk, and since 0.7.21 es/fr/it/pt/pl/nl (Gboard: English US, Pixel 8+), on the text before the cursor |
 | Auto punctuation | ✅ (whisper writes it) |
 | Rambler, sign-to-text, "Fix it" by voice | ☁️ |
 

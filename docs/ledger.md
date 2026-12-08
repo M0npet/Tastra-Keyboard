@@ -2024,3 +2024,16 @@ valid word (2000 frequent, ~700 rare) is changed: 0 throughout.
   declared dependency).
 - Not run locally (no Arch here): the CI job `package` runs makepkg with the
   test suite, namcap, and installs the result.
+
+## 2026-12-08 — 0.7.21 voice commands in six more languages, Morse key repeat
+
+- CI has not run since 0.7.20: GitHub refuses the jobs over the account's
+  billing settings. Checked here instead (Qt 6.4 sandbox with the
+  setShellIntegration stub): 23/23, ASan + UBSan 23/23. The AUR package is
+  still unbuilt on Arch.
+- Voice phrases for es/fr/it/pt/pl/nl were written from knowledge of the
+  languages, not from recordings; what Whisper actually writes for them is
+  untested. The edit verbs act only when the named words are in the text,
+  so a wrong guess falls back to dictation.
+- Dutch "voeg X in voor Y" / "voeg X voor Y in": the particle is dropped on
+  either side.

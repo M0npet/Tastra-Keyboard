@@ -158,6 +158,59 @@ private Q_SLOTS:
         QCOMPARE(apply("one  two three ", "change one two to four"), QStringLiteral("four three "));
     }
 
+    void commandsInTheLanguagesAddedLater()
+    {
+        // 0.7.21: the same commands and edits in Spanish, French, Italian,
+        // Portuguese, Polish and Dutch.
+        auto kind = [](const char *said) { return parseVoiceCommand(QString::fromUtf8(said)).kind; };
+        for (const char *said : {"Borra la última palabra.", "Supprime le dernier mot.", "Cancella l’ultima parola.",
+                                 "Apaga a última palavra.", "Usuń ostatnie słowo.", "Verwijder het laatste woord."})
+            QVERIFY2(kind(said) == VoiceCommand::DeleteLastWord, said);
+        for (const char *said : {"Borra todo.", "Tout effacer.", "Cancella tutto.", "Apaga tudo.", "Usuń wszystko.", "Wis alles."})
+            QVERIFY2(kind(said) == VoiceCommand::ClearAll, said);
+        for (const char *said : {"Enviar.", "Envoyer.", "Invia.", "Wyślij.", "Verzenden."})
+            QVERIFY2(kind(said) == VoiceCommand::Send, said);
+        for (const char *said : {"Nueva línea.", "À la ligne.", "A capo.", "Nova linha.", "Nowa linia.", "Nieuwe regel."})
+            QVERIFY2(kind(said) == VoiceCommand::NewLine, said);
+        for (const char *said : {"Deshacer.", "Annuler.", "Annulla.", "Desfazer.", "Cofnij.", "Ongedaan maken."})
+            QVERIFY2(kind(said) == VoiceCommand::Undo, said);
+        QCOMPARE(parseVoiceCommand(QString::fromUtf8("Nuevo párrafo.")).argument, QStringLiteral("\n\n"));
+        QCOMPARE(kind("Champ suivant."), VoiceCommand::NextField);
+        QCOMPARE(kind("Następne pole"), VoiceCommand::NextField);
+        QCOMPARE(parseVoiceCommand(QString::fromUtf8("Émoji cœur")).kind, VoiceCommand::Emoji);
+
+        auto apply = [](const char *text, const char *said) {
+            return applyVoiceEdit(QString::fromUtf8(text), parseVoiceCommand(QString::fromUtf8(said)));
+        };
+        QCOMPARE(apply("Nos vemos mañana. ", "Cambia mañana por hoy."), QString::fromUtf8("Nos vemos hoy. "));
+        QCOMPARE(apply("À demain matin ", "Remplace demain par lundi"), QString::fromUtf8("À lundi matin "));
+        QCOMPARE(apply("Ci vediamo domani ", "Sostituisci domani con oggi"), QStringLiteral("Ci vediamo oggi "));
+        QCOMPARE(apply("Até amanhã ", "Troca amanhã por hoje"), QString::fromUtf8("Até hoje "));
+        QCOMPARE(apply("Do jutra ", "Zamień jutra na piątku"), QString::fromUtf8("Do piątku "));
+        QCOMPARE(apply("Tot morgen ", "Vervang morgen door vrijdag"), QStringLiteral("Tot vrijdag "));
+        QCOMPARE(apply("Es muy muy bueno ", "Borra la palabra muy."), QStringLiteral("Es muy bueno "));
+        QCOMPARE(apply("C'est vraiment bien ", "Supprime vraiment"), QStringLiteral("C'est bien "));
+        QCOMPARE(apply("To jest dobre ", "Wstaw bardzo przed dobre"), QStringLiteral("To jest bardzo dobre "));
+        QCOMPARE(apply("Het is goed ", "Voeg heel in voor goed"), QStringLiteral("Het is heel goed "));
+        QCOMPARE(apply("Het is goed ", "Voeg heel voor goed in"), QStringLiteral("Het is heel goed "));
+        QCOMPARE(apply("È stato bello ", "Inserisci molto dopo stato"), QString::fromUtf8("È stato molto bello "));
+        QCOMPARE(apply("Era bom ", "Insere muito depois de era"), QStringLiteral("Era muito bom "));
+        QCOMPARE(apply("Hecho", "Inserta gracias al final."), QStringLiteral("Hecho gracias"));
+        QCOMPARE(apply("vivo en madrid ", "Pon madrid en mayúscula"), QStringLiteral("vivo en Madrid "));
+        QCOMPARE(apply("je suis à paris ", "Mets paris en majuscule."), QString::fromUtf8("je suis à Paris "));
+        QCOMPARE(apply("jestem w krakowie ", "Napisz krakowie wielką literą"), QStringLiteral("jestem w Krakowie "));
+        QVERIFY(!apply("Hola a todos ", "Borra mañana"));                           // not there: dictation
+        // Dictation that only looks like a command stays dictation.
+        QCOMPARE(kind("Cambia el mundo."), VoiceCommand::None);
+        QCOMPARE(kind("Je change souvent d'avis."), VoiceCommand::None);
+
+        QCOMPARE(applySpokenPunctuation(QString::fromUtf8("Cómo estás signo de interrogación")), QString::fromUtf8("Cómo estás?"));
+        QCOMPARE(applySpokenPunctuation(QString::fromUtf8("Ça va point d’interrogation")), QString::fromUtf8("Ça va?"));
+        QCOMPARE(applySpokenPunctuation(QStringLiteral("Hoe gaat het vraagteken")), QStringLiteral("Hoe gaat het?"));
+        QCOMPARE(applySpokenPunctuation(QStringLiteral("Bene virgola")), QStringLiteral("Bene,"));
+        QCOMPARE(applySpokenPunctuation(QStringLiteral("Dobrze przecinek")), QStringLiteral("Dobrze,"));
+    }
+
     void shortEmojiNamesMeanTheUsualEmoji()
     {
         QCOMPARE(spokenEmojiAlias(QStringLiteral("Heart")), QString::fromUtf8("\u2764\uFE0F"));

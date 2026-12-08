@@ -732,6 +732,27 @@ private Q_SLOTS:
         tap(findNamed(view.rootObject(), QStringLiteral("morseBackspaceKey")));
         QVERIFY(bridge.morseCode().isEmpty());
         QCOMPARE(backend.commits.join(QString()), QStringLiteral("a i"));
+        // Gboard "Key repeat": off, a hold is one dot; on, it repeats.
+        {
+            const QPoint at = dot->mapToScene(QPointF(dot->width() / 2, dot->height() / 2)).toPoint();
+            QTest::touchEvent(&view, touch).press(0, at);
+            QTest::qWait(bridge.longPressDelay() + 600);
+            QTest::touchEvent(&view, touch).release(0, at);
+            QTRY_COMPARE(bridge.morseCode(), QStringLiteral("."));
+            bridge.backspace();
+            bridge.setMorseKeyRepeat(true);
+            QTest::touchEvent(&view, touch).press(0, at);
+            QTRY_VERIFY_WITH_TIMEOUT(bridge.morseCode().size() >= 3, bridge.longPressDelay() + 2000);
+            QTest::touchEvent(&view, touch).release(0, at);
+            QTest::qWait(300);
+            const QString held = bridge.morseCode();
+            QVERIFY2(held.size() >= 3 && !held.contains(QLatin1Char('-')), qPrintable(held));
+            QTest::qWait(400);
+            QCOMPARE(bridge.morseCode(), held);                                  // stopped with the release
+            while (!bridge.morseCode().isEmpty()) bridge.backspace();
+            QCOMPARE(QSettings().value(QStringLiteral("morseKeyRepeat")).toBool(), true);
+            bridge.setMorseKeyRepeat(false);
+        }
         // Symbols still have their page; the Morse keys come back after it.
         bridge.toggleSymbols();
         QTRY_VERIFY(!dot->isVisible());

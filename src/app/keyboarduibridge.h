@@ -120,6 +120,8 @@ class KeyboardUiBridge final : public QObject
     // (0: off; otherwise a pause ends the word with a space), in ms.
     Q_PROPERTY(int morseCharacterTimeout READ morseCharacterTimeout NOTIFY typingPreferencesChanged)
     Q_PROPERTY(int morseWordTimeout READ morseWordTimeout NOTIFY typingPreferencesChanged)
+    // Gboard "Key repeat": a held dot or dash key repeats (off by default).
+    Q_PROPERTY(bool morseKeyRepeat READ morseKeyRepeat WRITE setMorseKeyRepeat NOTIFY typingPreferencesChanged)
     Q_PROPERTY(bool showLanguageKey READ showLanguageKey WRITE setShowLanguageKey NOTIFY uiPreferencesChanged)
     Q_PROPERTY(bool autoSpaceAfterPunctuation READ autoSpaceAfterPunctuation WRITE setAutoSpaceAfterPunctuation NOTIFY typingPreferencesChanged)
     // Gboard "Emoji fast-access row": recent emoji above the keys.
@@ -276,6 +278,8 @@ public:
     QVariantList morseHints() const;
     int morseCharacterTimeout() const { return m_morseCharacterTimeout; }
     int morseWordTimeout() const { return m_morseWordTimeout; }
+    bool morseKeyRepeat() const { return m_morseKeyRepeat; }
+    Q_INVOKABLE void setMorseKeyRepeat(bool enabled);
     Q_INVOKABLE void morseDot() { keyMorse(false); }
     Q_INVOKABLE void morseDash() { keyMorse(true); }
     // Types the keyed sign now; false when nothing was keyed.
@@ -559,6 +563,7 @@ private:
     QTimer m_morseWordTimer;
     int m_morseCharacterTimeout = 800;
     int m_morseWordTimeout = 0;
+    bool m_morseKeyRepeat = false;
     bool m_emojiSearchActive = false;
     QString m_emojiSearchText;
     QString m_wordEntryStep;

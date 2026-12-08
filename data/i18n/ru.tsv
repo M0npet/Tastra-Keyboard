@@ -106,3 +106,4 @@ Morse: character timeout	Морзе: пауза до буквы
 Morse: word timeout	Морзе: пауза до пробела
 Never	Никогда
 %1 s	%1 с
+Morse: key repeat	Морзе: повтор при удержании

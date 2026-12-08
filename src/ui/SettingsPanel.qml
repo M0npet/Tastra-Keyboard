@@ -88,6 +88,13 @@ Flickable {
         }
 
         Row {
+            visible: keyboardBridge.morseLayout
+            width: parent.width; spacing: 12
+            Text { width: parent.width - morseRepeatButton.width - parent.spacing; height: morseRepeatButton.height; verticalAlignment: Text.AlignVCenter; text: qsTr("Morse: key repeat"); color: root.textColor; font.pixelSize: root.portrait ? 17 : 15; wrapMode: Text.WordWrap }
+            PanelButton { id: morseRepeatButton; objectName: "morseKeyRepeatButton"; width: root.portrait ? 170 : 150; label: keyboardBridge.morseKeyRepeat ? qsTr("On") : qsTr("Off"); onTriggered: keyboardBridge.setMorseKeyRepeat(!keyboardBridge.morseKeyRepeat) }
+        }
+
+        Row {
             // Gboard follows the system language; here it can also be chosen.
             width: parent.width; spacing: 12
             Text { width: parent.width - uiLanguageButton.width - parent.spacing; height: uiLanguageButton.height; verticalAlignment: Text.AlignVCenter; text: qsTr("Interface language"); color: root.textColor; font.pixelSize: root.portrait ? 17 : 15 }

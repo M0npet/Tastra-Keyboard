@@ -1562,6 +1562,21 @@ Rectangle {
                 labelPixelSize: root.metrics.fontSize * 2.4
                 popupEnabled: false
                 onTriggered: keyboardBridge.morseDot()
+                // Gboard "Key repeat": holding the key keys it again and again.
+                longPressEnabled: keyboardBridge.morseKeyRepeat
+                Timer {
+                    id: morseDotRepeat
+                    interval: 220
+                    repeat: true
+                    onTriggered: keyboardBridge.morseDot()
+                }
+                onLongPressed: {
+                    consumeRelease = true
+                    keyboardBridge.morseDot()
+                    morseDotRepeat.start()
+                }
+                onPressEnded: (x, y) => morseDotRepeat.stop()
+                onPressCancelled: morseDotRepeat.stop()
             }
             Key {
                 objectName: "morseDashKey"
@@ -1571,6 +1586,21 @@ Rectangle {
                 labelPixelSize: root.metrics.fontSize * 2.4
                 popupEnabled: false
                 onTriggered: keyboardBridge.morseDash()
+                // Gboard "Key repeat": holding the key keys it again and again.
+                longPressEnabled: keyboardBridge.morseKeyRepeat
+                Timer {
+                    id: morseDashRepeat
+                    interval: 220
+                    repeat: true
+                    onTriggered: keyboardBridge.morseDash()
+                }
+                onLongPressed: {
+                    consumeRelease = true
+                    keyboardBridge.morseDash()
+                    morseDashRepeat.start()
+                }
+                onPressEnded: (x, y) => morseDashRepeat.stop()
+                onPressCancelled: morseDashRepeat.stop()
             }
             Key {
                 objectName: "morseBackspaceKey"

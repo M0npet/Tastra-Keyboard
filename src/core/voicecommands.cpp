@@ -22,6 +22,7 @@ QString normalized(const QString &text)
     out.reserve(text.size());
     for (QChar ch : text.toLower()) {
         if (ch == QChar(0x0451)) ch = QChar(0x0435);       // ё -> е
+        if (ch == QChar(0x2019)) ch = QLatin1Char('\'');     // l’ultima -> l'ultima
         if (ch.isLetterOrNumber() || ch == QLatin1Char('\'')) out += ch;
         else out += QLatin1Char(' ');
     }
@@ -57,6 +58,33 @@ const QHash<QString, VoiceCommand::Kind> &phrases()
              "новий рядок", "з нового рядка"});
         add(VoiceCommand::Undo,
             {"undo", "rückgängig", "rückgängig machen", "отменить", "отмени", "скасувати", "скасуй"});
+        // Spanish, French, Italian, Portuguese, Polish, Dutch (0.7.21).
+        add(VoiceCommand::DeleteLastWord,
+            {"borra la última palabra", "borrar la última palabra", "elimina la última palabra",
+             "supprime le dernier mot", "supprimer le dernier mot", "efface le dernier mot", "effacer le dernier mot",
+             "cancella l'ultima parola", "cancellare l'ultima parola", "elimina l'ultima parola",
+             "apaga a última palavra", "apagar a última palavra", "apague a última palavra",
+             "usuń ostatnie słowo", "skasuj ostatnie słowo",
+             "verwijder laatste woord", "verwijder het laatste woord", "wis het laatste woord"});
+        add(VoiceCommand::ClearSentence,
+            {"borra la última frase", "borrar la última frase", "supprime la dernière phrase",
+             "efface la dernière phrase", "cancella l'ultima frase", "apaga a última frase", "apagar a última frase",
+             "usuń ostatnie zdanie", "verwijder laatste zin", "verwijder de laatste zin"});
+        add(VoiceCommand::ClearAll,
+            {"borra todo", "borrar todo", "eliminar todo", "tout effacer", "efface tout", "tout supprimer",
+             "supprime tout", "cancella tutto", "cancellare tutto", "elimina tutto", "apaga tudo", "apagar tudo",
+             "limpar tudo", "usuń wszystko", "wyczyść wszystko", "skasuj wszystko", "alles wissen", "wis alles",
+             "verwijder alles", "alles verwijderen"});
+        add(VoiceCommand::Send,
+            {"enviar", "envía", "enviar mensaje", "envoyer", "envoie", "envoyer le message", "invia", "inviare",
+             "invia messaggio", "invia il messaggio", "envia", "enviar mensagem", "wyślij", "wyślij wiadomość",
+             "verzenden", "verstuur", "versturen", "verstuur bericht"});
+        add(VoiceCommand::NewLine,
+            {"nueva línea", "línea nueva", "nouvelle ligne", "à la ligne", "nuova riga", "a capo", "nova linha",
+             "nowa linia", "nowy wiersz", "nieuwe regel"});
+        add(VoiceCommand::Undo,
+            {"deshacer", "deshaz", "annuler", "annule", "annulla", "annullare", "desfazer", "desfaz", "cofnij",
+             "ongedaan maken", "maak ongedaan"});
         return t;
     }();
     return table;
@@ -81,16 +109,19 @@ const QList<EditPattern> &editPatterns()
         // "at the end" before "after"/"before": "insert X at the end".
         // Only the verbs of commands ("add", "remove" are too common in
         // dictation); the words referred to must also be in the text.
-        add(VoiceCommand::InsertAtEnd, R"(^(?:insert|füge|вставь|вставить|встав|вставити)\s+(.+?)\s+(?:at the end|am ende(?:\s+ein)?|в конце|в конец|в кінці|в кінець)$)");
-        add(VoiceCommand::InsertBefore, R"(^(?:insert|füge|вставь|вставить|встав|вставити)\s+(.+?)\s+(?:before|vor|перед)\s+(.+?)(?:\s+ein)?$)");
-        add(VoiceCommand::InsertAfter, R"(^(?:insert|füge|вставь|вставить|встав|вставити)\s+(.+?)\s+(?:after|nach|после|після)\s+(.+?)(?:\s+ein)?$)");
-        add(VoiceCommand::ReplaceText, R"(^(?:change|replace|ändere|ändre|ersetze|замени|заменить|исправь|исправить|заміни|замінити|виправ|виправити)\s+(.+?)\s+(?:to|with|in|zu|durch|на)\s+(.+)$)");
+        add(VoiceCommand::InsertAtEnd, R"(^(?:insert|füge|вставь|вставить|встав|вставити|inserta|insertar|insère|insérer|inserisci|inserire|insere|inserir|insira|wstaw|voeg)\s+(.+?)\s+(?:at the end|am ende(?:\s+ein)?|в конце|в конец|в кінці|в кінець|al final|à la fin|alla fine|no fim|no final|na końcu|aan het einde?(?:\s+toe)?)$)");
+        add(VoiceCommand::InsertBefore, R"(^(?:insert|füge|вставь|вставить|встав|вставити|inserta|insertar|insère|insérer|inserisci|inserire|insere|inserir|insira|wstaw|voeg)\s+(.+?)(?:\s+(?:in|toe)(?=\s+(?:voor|na)\s))?\s+(?:before|vor|перед|antes de|avant|prima di|przed|voor)\s+(.+?)(?:\s+(?:ein|in|toe))?$)");
+        add(VoiceCommand::InsertAfter, R"(^(?:insert|füge|вставь|вставить|встав|вставити|inserta|insertar|insère|insérer|inserisci|inserire|insere|inserir|insira|wstaw|voeg)\s+(.+?)(?:\s+(?:in|toe)(?=\s+(?:voor|na)\s))?\s+(?:after|nach|после|після|después de|despues de|après|dopo|depois de|po|na)\s+(.+?)(?:\s+(?:ein|in|toe))?$)");
+        add(VoiceCommand::ReplaceText, R"(^(?:change|replace|ändere|ändre|ersetze|замени|заменить|исправь|исправить|заміни|замінити|виправ|виправити|cambia|cambiar|reemplaza|reemplazar|sustituye|remplace|remplacer|sostituisci|sostituire|troca|trocar|substitui|substituir|zamień|zmień|vervang|verander)\s+(.+?)\s+(?:to|with|in|zu|durch|на|por|par|con|na|door)\s+(.+)$)");
         add(VoiceCommand::Spell, R"(^(?:spell|buchstabiere)\s+(.+?)\s+(?:as|als)\s+(.+)$)");
         add(VoiceCommand::Capitalize, R"(^(?:capitali[sz]e)\s+(.+)$)");
         add(VoiceCommand::Capitalize, R"(^(?:schreibe?)\s+(.+?)\s+groß$)");
         add(VoiceCommand::Capitalize, R"(^(?:напиши|написать|напиши)\s+(.+?)\s+с (?:большой|заглавной) буквы$)");
         add(VoiceCommand::Capitalize, R"(^(?:напиши|написати)\s+(.+?)\s+з великої (?:літери|букви)$)");
-        add(VoiceCommand::DeleteText, R"(^(?:delete|lösche|lösch|удали|удалить|сотри|стереть|видали|видалити|зітри|стерти)\s+(?:the word\s+|das wort\s+|слово\s+)?(.+)$)");
+        add(VoiceCommand::Capitalize, R"(^(?:pon|poner|mets|mettre|metti|mettere|coloca|colocar|põe)\s+(.+?)\s+(?:en|in|em)\s+(?:mayúsculas?|majuscules?|maiuscolo|maiúsculas?)$)");
+        add(VoiceCommand::Capitalize, R"(^(?:napisz)\s+(.+?)\s+wielką literą$)");
+        add(VoiceCommand::Capitalize, R"(^(?:schrijf)\s+(.+?)\s+met (?:een )?hoofdletter$)");
+        add(VoiceCommand::DeleteText, R"(^(?:delete|lösche|lösch|удали|удалить|сотри|стереть|видали|видалити|зітри|стерти|borra|borrar|elimina|eliminar|supprime|supprimer|efface|effacer|cancella|cancellare|apaga|apagar|usuń|skasuj|verwijder|wis)\s+(?:the word\s+|das wort\s+|слово\s+|la palabra\s+|le mot\s+|la parola\s+|a palavra\s+|słowo\s+|het woord\s+)?(.+)$)");
         return l;
     }();
     return list;
@@ -111,7 +142,11 @@ QString bareArgument(QString text)
 const QStringList &paragraphPhrases()
 {
     static const QStringList list = {QStringLiteral("new paragraph"), QStringLiteral("neuer absatz"),
-                                     QString::fromUtf8("новый абзац"), QString::fromUtf8("новий абзац")};
+                                     QString::fromUtf8("новый абзац"), QString::fromUtf8("новий абзац"),
+                                     QString::fromUtf8("nuevo párrafo"), QString::fromUtf8("párrafo nuevo"),
+                                     QStringLiteral("nouveau paragraphe"), QStringLiteral("nuovo paragrafo"),
+                                     QString::fromUtf8("novo parágrafo"), QStringLiteral("nowy akapit"),
+                                     QStringLiteral("nieuwe alinea")};
     return list;
 }
 
@@ -135,7 +170,10 @@ VoiceCommand parseVoiceCommand(const QString &utterance)
     }
     static const QStringList nextField = {QStringLiteral("next"), QStringLiteral("next field"),
                                           QString::fromUtf8("nächstes feld"), QString::fromUtf8("следующее поле"),
-                                          QString::fromUtf8("наступне поле")};
+                                          QString::fromUtf8("наступне поле"), QStringLiteral("siguiente campo"),
+                                          QStringLiteral("champ suivant"), QStringLiteral("campo successivo"),
+                                          QString::fromUtf8("próximo campo"), QString::fromUtf8("następne pole"),
+                                          QStringLiteral("volgend veld")};
     if (nextField.contains(said)) {
         command.kind = VoiceCommand::NextField;
         return command;
@@ -164,7 +202,9 @@ VoiceCommand parseVoiceCommand(const QString &utterance)
     // "<name> emoji" / "эмодзи <name>": at most four words for the name.
     static const QStringList emojiWords = {QStringLiteral("emoji"), QStringLiteral("emojis"),
                                            QString::fromUtf8("эмодзи"), QString::fromUtf8("емодзі"),
-                                           QString::fromUtf8("смайлик")};
+                                           QString::fromUtf8("смайлик"), QString::fromUtf8("émoji"),
+                                           QString::fromUtf8("émojis"), QStringLiteral("emoticono"),
+                                           QStringLiteral("emotikona"), QStringLiteral("emotka")};
     QStringList words = said.split(QLatin1Char(' '));
     if (words.size() >= 2 && words.size() <= 5) {
         if (emojiWords.contains(words.last())) words.removeLast();
@@ -330,10 +370,10 @@ QString applySpokenPunctuation(const QString &dictation)
     // right before or after the name goes with it.
     static const QList<QPair<QRegularExpression, QString>> anywhere = {
         {QRegularExpression(QString::fromUtf8(
-             R"(\s*(?:[,.;:]\s*)?(?<!\p{L})(?:question mark|fragezeichen|вопросительный знак|знак питання)(?!\p{L})[.,!?]?)"), options),
+             R"(\s*(?:[,.;:]\s*)?(?<!\p{L})(?:question mark|fragezeichen|вопросительный знак|знак питання|signo de interrogación|point d['’]interrogation|punto interrogativo|ponto de interrogação|znak zapytania|vraagteken)(?!\p{L})[.,!?]?)"), options),
          QStringLiteral("?")},
         {QRegularExpression(QString::fromUtf8(
-             R"(\s*(?:[,.;:]\s*)?(?<!\p{L})(?:exclamation mark|exclamation point|ausrufezeichen|восклицательный знак|знак оклику)(?!\p{L})[.,!?]?)"),
+             R"(\s*(?:[,.;:]\s*)?(?<!\p{L})(?:exclamation mark|exclamation point|ausrufezeichen|восклицательный знак|знак оклику|signo de exclamación|point d['’]exclamation|punto esclamativo|ponto de exclamação|znak wykrzyknienia|uitroepteken)(?!\p{L})[.,!?]?)"),
              options),
          QStringLiteral("!")},
     };
@@ -342,7 +382,7 @@ QString applySpokenPunctuation(const QString &dictation)
     // words there. ("period", "Punkt", "точка", "крапка" can: "during that
     // period", "ein wichtiger Punkt"; Whisper writes the full stop itself.)
     static const QRegularExpression atEnd(QString::fromUtf8(
-        R"(\s*(?:[,.;:]\s*)?(?<!\p{L})(comma|komma|запятая|кома|full stop)(?!\p{L})[.,!?]?\s*$)"), options);
+        R"(\s*(?:[,.;:]\s*)?(?<!\p{L})(comma|komma|запятая|кома|coma|virgule|virgola|vírgula|przecinek|full stop)(?!\p{L})[.,!?]?\s*$)"), options);
     const QRegularExpressionMatch end = atEnd.match(text);
     if (end.hasMatch()) {
         const QString word = end.captured(1).toLower();
