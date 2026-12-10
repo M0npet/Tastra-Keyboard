@@ -31,7 +31,7 @@ fn main() {
     println!("{}x{} px: whole keyboard {whole:?}, one key {one:?}", canvas.width, canvas.height);
 
     // PNG wants R, G, B, A.
-    for pixel in canvas.data.chunks_exact_mut(4) {
+    for pixel in canvas.data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let size = tiny_skia::IntSize::from_wh(canvas.width, canvas.height).unwrap();

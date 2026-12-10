@@ -528,7 +528,7 @@ impl Harness {
         let Some(dir) = std::env::var_os("TASTRA_TEST_DUMP") else { return };
         let info = &self.server.buffer.as_ref().unwrap().1;
         let mut data = info.pixels();
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         let size = tiny_skia::IntSize::from_wh(info.width, info.height).unwrap();
