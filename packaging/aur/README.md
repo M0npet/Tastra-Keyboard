@@ -4,10 +4,13 @@
 package (`/usr/bin/tastra`, the desktop file KWin lists, `tastra-dictionaries`,
 `tastra-voice-setup`). CI builds and installs it on Arch for every push.
 
-Try it locally, without the AUR:
+Build and install it from a clone, without the AUR (also for updates):
 
-    cd packaging/aur/tastra-git
-    makepkg -si
+    ~/tastra/scripts/tastra-pkg-update.sh
+
+It pulls the repo and runs makepkg on a copy of the PKGBUILD in
+`~/.cache/tastra-pkg` (makepkg writes the version into PKGBUILD, which would
+block the next `git pull`). Extra arguments go to makepkg, e.g. `--nocheck`.
 
 Publish it (once; needs an account on https://aur.archlinux.org with an SSH
 public key in its profile):

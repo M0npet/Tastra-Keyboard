@@ -7,3 +7,9 @@ compile_commands.json
 *~
 /build-*.log
 __pycache__/
+# makepkg run inside the repo
+/packaging/aur/tastra-git/src/
+/packaging/aur/tastra-git/pkg/
+/packaging/aur/tastra-git/Tastra-Keyboard/
+/packaging/aur/tastra-git/*.pkg.tar.*
+/packaging/aur/tastra-git/*.log
