@@ -719,7 +719,9 @@ void KeyboardUiBridge::setGlideTrail(bool enabled)
 void KeyboardUiBridge::keyFeedback(const QString &kind)
 {
 #ifdef TASTRA_HAVE_KEY_SOUND
-    if (!m_keySound) return;
+    // Qt Multimedia needs an application object: without one (unit tests) a
+    // real audio server makes the process crash at exit.
+    if (!m_keySound || !QCoreApplication::instance()) return;
     static const QStringList kinds = {QStringLiteral("space"), QStringLiteral("delete"), QStringLiteral("return")};
     const QString name = kinds.contains(kind) ? kind : QStringLiteral("click");
     QSoundEffect *&sound = m_keySounds[name];
