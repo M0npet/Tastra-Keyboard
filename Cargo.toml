@@ -1,0 +1,21 @@
+# Tastra in Rust (branch `rust`): written next to the Qt version, which stays
+# in src/ until this one catches up. See docs/RUST.md.
+[workspace]
+resolver = "2"
+members = ["crates/tastra-core", "crates/tastra-render", "crates/tastra-wayland"]
+
+[workspace.package]
+version = "0.8.0-dev"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/M0npet/Tastra-Keyboard"
+
+[workspace.dependencies]
+tastra-core = { path = "crates/tastra-core" }
+tastra-render = { path = "crates/tastra-render" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

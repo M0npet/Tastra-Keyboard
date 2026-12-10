@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Keyboard logic shared by every backend. Nothing here knows about Wayland
+//! or pixels: sizes are logical pixels, time is milliseconds.
+
+pub mod geometry;
+pub mod keyboard;
+pub mod layout;
+pub mod reveal;
+pub mod visibility;

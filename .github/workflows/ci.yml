@@ -71,3 +71,23 @@ jobs:
         with:
           name: tastra-git-package
           path: /pkg/tastra-git-*.pkg.tar.zst
+
+  # The Rust version (docs/RUST.md): lint, tests (logic and the keyboard
+  # against a test compositor), release build.
+  rust:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed git base-devel rust fontconfig ttf-dejavu
+      - uses: actions/checkout@v5
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Release build
+        run: |
+          cargo build --locked --release
+          ls -l target/release/tastra

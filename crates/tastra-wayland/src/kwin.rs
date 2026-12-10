@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The keyboard as KWin's virtual keyboard.
+//!
+//! KWin starts the program named in the virtual-keyboard settings and offers
+//! only that program `zwp_input_method_v1` (text goes out through it) and
+//! `zwp_input_panel_v1` (the surface becomes the keyboard panel).
+//!
+//! The slide: KWin takes the bounding box of the surface's input region as the
+//! panel's geometry and resizes the focused application to it at once. So the
+//! surface always has the panel's full height, the picture moves up inside
+//! it, and the input region grows with the picture; the application is pushed
+//! up in step. The region is never empty: empty means "the whole surface".
+
+use std::error::Error;
+use std::os::fd::AsRawFd;
+use std::time::Instant;
+
+use tastra_core::geometry::{Metrics, Placement};
+use tastra_core::keyboard::{Keyboard, Output};
+use tastra_core::layout::Layout;
+use tastra_core::reveal::{plasma_duration_ms, Reveal};
+use tastra_core::visibility::Visibility;
+use tastra_render::{Canvas, Font, PixelRect, Renderer};
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::{
+    wl_buffer::{self, WlBuffer},
+    wl_callback::{self, WlCallback},
+    wl_compositor::WlCompositor,
+    wl_output::{self, WlOutput},
+    wl_pointer::{self, WlPointer},
+    wl_region::WlRegion,
+    wl_registry::{self, WlRegistry},
+    wl_seat::{self, WlSeat},
+    wl_shm::WlShm,
+    wl_shm_pool::WlShmPool,
+    wl_surface::WlSurface,
+    wl_touch::{self, WlTouch},
+};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::input_method::zv1::client::{
+    zwp_input_method_context_v1::{self, ZwpInputMethodContextV1},
+    zwp_input_method_v1::{self, ZwpInputMethodV1},
+    zwp_input_panel_surface_v1::{Position, ZwpInputPanelSurfaceV1},
+    zwp_input_panel_v1::ZwpInputPanelV1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
+
+use crate::shm::{BufferId, Pool};
+
+/// Without a frame callback for this long (the compositor does not show the
+/// panel right now), the slide moves on by the clock.
+const FRAME_WATCHDOG_MS: u64 = 50;
+/// Left mouse button (linux/input-event-codes.h).
+const BTN_LEFT: u32 = 0x110;
+
+/// Runs the keyboard until the compositor closes the connection.
+pub fn run(conn: Connection) -> Result<(), Box<dyn Error>> {
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+
+    let mut app = App::new(qh);
+    queue.roundtrip(&mut app)?; // the globals
+    queue.roundtrip(&mut app)?; // the screen's size and scale
+    app.check_globals()?;
+
+    loop {
+        app.update();
+        not_ready_is_fine(queue.flush())?;
+        if let Some(guard) = queue.prepare_read() {
+            let mut fd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd; the fd is open while `guard` lives.
+            let ready = unsafe { libc::poll(&mut fd, 1, app.timeout_ms()) };
+            if ready > 0 {
+                not_ready_is_fine(guard.read().map(drop))?;
+            }
+        }
+        queue.dispatch_pending(&mut app)?;
+    }
+}
+
+/// A socket that is not ready (a message has arrived in part, or the
+/// compositor is slow to read) is no error: the loop comes round again.
+fn not_ready_is_fine(result: Result<(), WaylandError>) -> Result<(), WaylandError> {
+    match result {
+        Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        other => other,
+    }
+}
+
+/// Who is holding a key down.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Touch(i32),
+    Pointer,
+}
+
+struct Held {
+    source: Source,
+    key: usize,
+}
+
+/// The panel while it is on screen.
+struct Panel {
+    surface: WlSurface,
+    _role: ZwpInputPanelSurfaceV1,
+    viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
+    /// A frame callback is out since this time.
+    frame: Option<(WlCallback, u64)>,
+    /// The offset of the picture in the frame on screen.
+    offset: Option<u32>,
+    /// Canvas pixels changed since that frame.
+    damage: Option<PixelRect>,
+    /// The surface size last sent, in logical pixels.
+    size: (u32, u32),
+}
+
+#[derive(Default)]
+struct Screen {
+    output: Option<WlOutput>,
+    xdg: Option<ZxdgOutputV1>,
+    /// Current mode in device pixels, as the panel is mounted.
+    mode: (i32, i32),
+    /// Turned by 90° or 270°.
+    sideways: bool,
+    integer_scale: i32,
+    /// Size in logical pixels (xdg-output).
+    logical: Option<(i32, i32)>,
+}
+
+struct App {
+    qh: QueueHandle<App>,
+    started: Instant,
+
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    seat: Option<WlSeat>,
+    xdg_outputs: Option<ZxdgOutputManagerV1>,
+    viewporter: Option<WpViewporter>,
+    fractional_scales: Option<WpFractionalScaleManagerV1>,
+    input_method: Option<ZwpInputMethodV1>,
+    input_panel: Option<ZwpInputPanelV1>,
+    screen: Screen,
+
+    touch: Option<WlTouch>,
+    pointer: Option<WlPointer>,
+    pointer_at: (f64, f64),
+    context: Option<ZwpInputMethodContextV1>,
+    /// From `commit_state`; goes back with everything sent.
+    serial: u32,
+
+    layout: Layout,
+    keyboard: Keyboard,
+    renderer: Renderer,
+    visibility: Visibility,
+    reveal: Reveal,
+    held: Option<Held>,
+
+    /// The scale the compositor asked for, in 120ths; 0: not told yet.
+    preferred_scale: u32,
+    /// The scale the picture is drawn at, in 120ths.
+    scale: u32,
+    placement: Option<Placement>,
+    canvas: Option<Canvas>,
+    pool: Option<Pool>,
+    pools_made: u32,
+    panel: Option<Panel>,
+    /// The picture, its place or the screen changed: a new frame is due.
+    needs_frame: bool,
+    needs_layout: bool,
+}
+
+impl App {
+    fn new(qh: QueueHandle<App>) -> App {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".config")));
+        let kdeglobals = config.and_then(|dir| std::fs::read_to_string(dir.join("kdeglobals")).ok()).unwrap_or_default();
+        let font = Font::system();
+        if font.is_none() {
+            eprintln!("tastra: no font found (set TASTRA_FONT to a .ttf file); keys have no letters");
+        }
+        App {
+            qh,
+            started: Instant::now(),
+            compositor: None,
+            shm: None,
+            seat: None,
+            xdg_outputs: None,
+            viewporter: None,
+            fractional_scales: None,
+            input_method: None,
+            input_panel: None,
+            screen: Screen { integer_scale: 1, ..Screen::default() },
+            touch: None,
+            pointer: None,
+            pointer_at: (0.0, 0.0),
+            context: None,
+            serial: 0,
+            layout: Layout::english(),
+            keyboard: Keyboard::default(),
+            renderer: Renderer::new(font),
+            visibility: Visibility::default(),
+            reveal: Reveal::new(plasma_duration_ms(&kdeglobals)),
+            held: None,
+            preferred_scale: 0,
+            scale: 120,
+            placement: None,
+            canvas: None,
+            pool: None,
+            pools_made: 0,
+            panel: None,
+            needs_frame: false,
+            needs_layout: true,
+        }
+    }
+
+    fn check_globals(&self) -> Result<(), Box<dyn Error>> {
+        if self.input_method.is_none() || self.input_panel.is_none() {
+            return Err("the compositor does not offer zwp_input_method_v1 and zwp_input_panel_v1 to this program. \
+                KWin gives them only to the keyboard chosen in System Settings > Keyboard > Virtual Keyboard."
+                .into());
+        }
+        if self.compositor.is_none() || self.shm.is_none() || self.screen.output.is_none() {
+            return Err("the compositor lacks wl_compositor (version 4), wl_shm or a wl_output".into());
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Whether fractional scales can be used: the buffer is then drawn at
+    /// the exact scale and the viewport gives the surface its logical size.
+    fn fractional(&self) -> bool {
+        self.viewporter.is_some() && self.fractional_scales.is_some()
+    }
+
+    /// The screen's size in logical pixels.
+    fn screen_size(&self) -> (u32, u32) {
+        let screen = &self.screen;
+        let (w, h) = screen.logical.unwrap_or_else(|| {
+            let (w, h) = if screen.sideways { (screen.mode.1, screen.mode.0) } else { screen.mode };
+            (w / screen.integer_scale.max(1), h / screen.integer_scale.max(1))
+        });
+        (w.max(1) as u32, h.max(1) as u32)
+    }
+
+    /// The scale to draw at, in 120ths.
+    fn wanted_scale(&self) -> u32 {
+        if !self.fractional() {
+            return self.screen.integer_scale.max(1) as u32 * 120;
+        }
+        if self.preferred_scale > 0 {
+            return self.preferred_scale;
+        }
+        // Not told yet: what the screen's two sizes say, to the nearest 120th.
+        let device = if self.screen.sideways { self.screen.mode.1 } else { self.screen.mode.0 };
+        match self.screen.logical {
+            Some((logical, _)) if logical > 0 && device > 0 => (device as f32 * 120.0 / logical as f32).round().max(1.0) as u32,
+            _ => 120,
+        }
+    }
+
+    /// Places the keys for the screen and draws the canvas anew.
+    fn lay_out(&mut self) {
+        self.needs_layout = false;
+        let (width, height) = self.screen_size();
+        let scale = self.wanted_scale();
+        let placement = Placement::new(&self.layout, width, Metrics::for_screen(width, height));
+        if self.placement.as_ref() == Some(&placement) && self.scale == scale && self.canvas.is_some() {
+            return;
+        }
+        self.scale = scale;
+        let pixels = |logical: u32| (logical as u64 * scale as u64 + 60) / 120;
+        let (w, h) = (pixels(placement.width) as u32, pixels(placement.height) as u32);
+        self.placement = Some(placement);
+        self.held = None;
+        if self.canvas.as_ref().is_none_or(|c| (c.width, c.height) != (w, h)) {
+            self.canvas = Some(Canvas::new(w, h));
+            self.pool = None;
+        }
+        self.draw_all();
+    }
+
+    fn draw_all(&mut self) {
+        let (Some(canvas), Some(placement)) = (&mut self.canvas, &self.placement) else { return };
+        let pressed = self.held.as_ref().map(|held| held.key);
+        self.renderer.draw(canvas, placement, &self.keyboard, pressed, self.scale as f32 / 120.0);
+        if let Some(pool) = &mut self.pool {
+            pool.invalidate();
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.offset = None;
+        }
+        self.needs_frame = true;
+    }
+
+    fn draw_key(&mut self, key: usize, pressed: bool) {
+        let (Some(canvas), Some(placement)) = (&mut self.canvas, &self.placement) else { return };
+        let Some(rect) = self.renderer.draw_key(canvas, placement, key, &self.keyboard, pressed, self.scale as f32 / 120.0) else { return };
+        if let Some(pool) = &mut self.pool {
+            pool.mark_stale(rect);
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.damage = Some(panel.damage.map_or(rect, |old| old.union(rect)));
+        }
+        self.needs_frame = true;
+    }
+
+    /// Brings the panel in line with the state: called before every wait.
+    fn update(&mut self) {
+        let now = self.now();
+        let wanted = self.visibility.visible(now);
+        if wanted {
+            if self.panel.is_none() {
+                self.map_panel();
+            }
+            self.reveal.show(now);
+        } else {
+            self.reveal.hide(now);
+        }
+        if self.panel.is_none() {
+            return;
+        }
+        if self.needs_layout {
+            self.lay_out();
+        }
+
+        let waiting = self.panel.as_ref().and_then(|panel| panel.frame.as_ref()).is_some_and(|(_, since)| now < since + FRAME_WATCHDOG_MS);
+        if (self.reveal.animating() || self.needs_frame) && !waiting {
+            self.reveal.tick(now);
+            if let Some(placement) = &self.placement {
+                self.reveal.settle(placement.height);
+            }
+            if !wanted && self.reveal.value() == 0.0 {
+                self.unmap_panel();
+            } else {
+                self.present(now);
+            }
+        } else if !wanted && !self.reveal.animating() && self.reveal.value() == 0.0 {
+            self.unmap_panel();
+        }
+    }
+
+    /// How long the event loop may sleep; -1: until the compositor speaks.
+    fn timeout_ms(&self) -> i32 {
+        let now = self.now();
+        let mut wake: Option<u64> = self.visibility.deadline_ms();
+        if let Some(panel) = &self.panel {
+            if self.reveal.animating() {
+                // No callback out and still sliding: no buffer was free. Its
+                // release wakes us; the watchdog is only the safety net.
+                let frame = panel.frame.as_ref().map_or(now, |(_, since)| *since) + FRAME_WATCHDOG_MS;
+                wake = Some(wake.map_or(frame, |at| at.min(frame)));
+            }
+        }
+        wake.map_or(-1, |at| at.saturating_sub(now).min(i32::MAX as u64) as i32)
+    }
+
+    fn map_panel(&mut self) {
+        let (Some(compositor), Some(input_panel), Some(output)) = (&self.compositor, &self.input_panel, &self.screen.output) else {
+            return;
+        };
+        let surface = compositor.create_surface(&self.qh, ());
+        let role = input_panel.get_input_panel_surface(&surface, &self.qh, ());
+        role.set_toplevel(output, Position::CenterBottom as u32);
+        let (viewport, fractional) = match (&self.viewporter, &self.fractional_scales) {
+            (Some(viewporter), Some(scales)) => {
+                (Some(viewporter.get_viewport(&surface, &self.qh, ())), Some(scales.get_fractional_scale(&surface, &self.qh, ())))
+            }
+            _ => (None, None),
+        };
+        self.panel = Some(Panel { surface, _role: role, viewport, fractional, frame: None, offset: None, damage: None, size: (0, 0) });
+        self.needs_layout = true;
+        self.needs_frame = true;
+    }
+
+    fn unmap_panel(&mut self) {
+        let Some(panel) = self.panel.take() else { return };
+        if let Some(viewport) = panel.viewport {
+            viewport.destroy();
+        }
+        if let Some(fractional) = panel.fractional {
+            fractional.destroy();
+        }
+        // The role has no destroy request; it goes with its surface.
+        panel.surface.destroy();
+        // With the surface gone the compositor reads no buffer of ours, and
+        // not every compositor says so with a release event.
+        if let Some(pool) = &mut self.pool {
+            for slot in &mut pool.slots {
+                slot.busy = false;
+            }
+        }
+        self.pointer_cancelled();
+        self.needs_frame = false;
+        // The picture and the buffers stay: the next slide in starts at once.
+    }
+
+    /// Sends a frame: the top rows of the canvas, as far as the slide has come.
+    fn present(&mut self, now: u64) {
+        let (Some(panel), Some(canvas), Some(placement), Some(compositor), Some(shm)) =
+            (&mut self.panel, &self.canvas, &self.placement, &self.compositor, &self.shm)
+        else {
+            return;
+        };
+        if self.pool.is_none() {
+            self.pools_made += 1;
+            match Pool::new(shm, &self.qh, self.pools_made, canvas.width, canvas.height) {
+                Ok(pool) => self.pool = Some(pool),
+                Err(error) => {
+                    eprintln!("tastra: no memory for the picture: {error}");
+                    return;
+                }
+            }
+        }
+        let (width, height) = (placement.width, placement.height);
+        let shown = self.reveal.shown_height(height);
+        let offset = (((height - shown) as u64 * self.scale as u64 + 60) / 120).min(canvas.height as u64 - 1) as u32;
+        if panel.offset == Some(offset) && panel.damage.is_none() {
+            // The slide has not come a pixel further: only ask for the next frame.
+            panel.frame = self.reveal.animating().then(|| (panel.surface.frame(&self.qh, ()), now));
+            if panel.frame.is_some() {
+                panel.surface.commit();
+            }
+            self.needs_frame = false;
+            return;
+        }
+
+        let Some(pool) = &mut self.pool else { return };
+        // Both buffers with the compositor: the release event brings us back.
+        let Some(index) = pool.free_slot() else { return };
+
+        let stride = canvas.width as usize * 4;
+        let rows = (canvas.height - offset) as usize;
+
+        let whole = PixelRect { x: 0, y: 0, w: canvas.width, h: canvas.height };
+        let slot_offset = pool.slots[index].offset;
+        let stale = pool.slots[index].stale.take();
+        let pixels = pool.pixels(index);
+        if slot_offset != Some(offset) {
+            pixels[..offset as usize * stride].fill(0);
+            pixels[offset as usize * stride..].copy_from_slice(&canvas.data[..rows * stride]);
+        } else if let Some(rect) = stale {
+            let (from, to) = (rect.x as usize * 4, (rect.x + rect.w) as usize * 4);
+            for y in rect.y as usize..((rect.y + rect.h) as usize).min(rows) {
+                let (source, target) = (y * stride, (y + offset as usize) * stride);
+                pixels[target + from..target + to].copy_from_slice(&canvas.data[source + from..source + to]);
+            }
+        }
+        let slot = &mut pool.slots[index];
+        slot.offset = Some(offset);
+        slot.busy = true;
+
+        let surface = &panel.surface;
+        if panel.size != (width, height) {
+            panel.size = (width, height);
+            match &panel.viewport {
+                Some(viewport) => viewport.set_destination(width as i32, height as i32),
+                None => surface.set_buffer_scale((self.scale / 120) as i32),
+            }
+        }
+        surface.attach(Some(&slot.buffer), 0, 0);
+        let damage = if panel.offset == Some(offset) { panel.damage } else { Some(whole) };
+        if let Some(rect) = damage {
+            surface.damage_buffer(rect.x as i32, (rect.y + offset) as i32, rect.w as i32, rect.h as i32);
+        }
+        panel.offset = Some(offset);
+        panel.damage = None;
+
+        let region = compositor.create_region(&self.qh, ());
+        region.add(0, (height - shown) as i32, width as i32, shown as i32);
+        surface.set_input_region(Some(&region));
+        surface.set_opaque_region(Some(&region));
+        region.destroy();
+        panel.frame = self.reveal.animating().then(|| (surface.frame(&self.qh, ()), now));
+        surface.commit();
+        self.needs_frame = false;
+    }
+
+    /// The key at a point of the surface, while the panel may still be sliding.
+    fn key_at(&self, x: f64, y: f64) -> Option<usize> {
+        let placement = self.placement.as_ref()?;
+        let hidden = placement.height - self.reveal.shown_height(placement.height);
+        placement.hit(x as f32, y as f32 - hidden as f32)
+    }
+
+    fn pointer_down(&mut self, source: Source, x: f64, y: f64) {
+        // A second finger before the first has left: the first key is typed
+        // now, as when typing fast with two thumbs.
+        if let Some(held) = self.held.take() {
+            self.type_key(held.key);
+        }
+        if let Some(key) = self.key_at(x, y) {
+            self.held = Some(Held { source, key });
+            self.draw_key(key, true);
+        }
+    }
+
+    fn pointer_moved(&mut self, source: Source, x: f64, y: f64) {
+        let Some(held) = self.held.as_ref().filter(|held| held.source == source) else { return };
+        let (old, new) = (held.key, self.key_at(x, y));
+        if new == Some(old) {
+            return;
+        }
+        self.draw_key(old, false);
+        self.held = new.map(|key| Held { source, key });
+        if let Some(key) = new {
+            self.draw_key(key, true);
+        }
+    }
+
+    fn pointer_up(&mut self, source: Source) {
+        if self.held.as_ref().is_some_and(|held| held.source == source) {
+            if let Some(held) = self.held.take() {
+                self.type_key(held.key);
+            }
+        }
+    }
+
+    fn pointer_cancelled(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.draw_key(held.key, false);
+        }
+    }
+
+    /// A key was pressed and let go.
+    fn type_key(&mut self, key: usize) {
+        let Some(action) = self.placement.as_ref().and_then(|p| p.keys.get(key)).map(|k| k.action) else { return };
+        let shift = self.keyboard.shift;
+        let output = self.keyboard.press(action);
+        if self.keyboard.shift != shift {
+            self.draw_all(); // every letter changes case
+        } else {
+            self.draw_key(key, false);
+        }
+        let (Some(output), Some(context)) = (output, &self.context) else { return };
+        match output {
+            Output::Text(c) => context.commit_string(self.serial, c.to_string()),
+            Output::Keysym(sym) => {
+                let time = self.now() as u32;
+                context.keysym(self.serial, time, sym, 1, 0);
+                context.keysym(self.serial, time, sym, 0, 0);
+            }
+        }
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for App {
+    fn event(app: &mut Self, registry: &WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        let wl_registry::Event::Global { name, interface, version } = event else { return };
+        match interface.as_str() {
+            "wl_compositor" if version >= 4 => app.compositor = Some(registry.bind(name, 4, qh, ())),
+            "wl_shm" => app.shm = Some(registry.bind(name, 1, qh, ())),
+            "wl_seat" if app.seat.is_none() => app.seat = Some(registry.bind(name, version.min(5), qh, ())),
+            // The first screen; choosing among several comes later.
+            "wl_output" if app.screen.output.is_none() => {
+                let output: WlOutput = registry.bind(name, version.min(2), qh, ());
+                if let Some(manager) = &app.xdg_outputs {
+                    app.screen.xdg = Some(manager.get_xdg_output(&output, qh, ()));
+                }
+                app.screen.output = Some(output);
+            }
+            "zxdg_output_manager_v1" => {
+                let manager: ZxdgOutputManagerV1 = registry.bind(name, version.min(3), qh, ());
+                if let (Some(output), None) = (&app.screen.output, &app.screen.xdg) {
+                    app.screen.xdg = Some(manager.get_xdg_output(output, qh, ()));
+                }
+                app.xdg_outputs = Some(manager);
+            }
+            "wp_viewporter" => app.viewporter = Some(registry.bind(name, 1, qh, ())),
+            "wp_fractional_scale_manager_v1" => app.fractional_scales = Some(registry.bind(name, 1, qh, ())),
+            "zwp_input_method_v1" => app.input_method = Some(registry.bind(name, 1, qh, ())),
+            "zwp_input_panel_v1" => app.input_panel = Some(registry.bind(name, 1, qh, ())),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, ()> for App {
+    fn event(app: &mut Self, _: &WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_output::Event::Geometry { transform, .. } => {
+                use wl_output::Transform as T;
+                app.screen.sideways = matches!(transform, WEnum::Value(T::_90 | T::_270 | T::Flipped90 | T::Flipped270));
+            }
+            wl_output::Event::Mode { flags: WEnum::Value(flags), width, height, .. } if flags.contains(wl_output::Mode::Current) => {
+                app.screen.mode = (width, height);
+            }
+            wl_output::Event::Scale { factor } => app.screen.integer_scale = factor,
+            _ => {}
+        }
+        app.needs_layout = true;
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, ()> for App {
+    fn event(app: &mut Self, _: &ZxdgOutputV1, event: zxdg_output_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zxdg_output_v1::Event::LogicalSize { width, height } = event {
+            app.screen.logical = Some((width, height));
+            app.needs_layout = true;
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for App {
+    fn event(app: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            app.preferred_scale = scale;
+            app.needs_layout = true;
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for App {
+    fn event(app: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        let wl_seat::Event::Capabilities { capabilities: WEnum::Value(capabilities) } = event else { return };
+        if capabilities.contains(wl_seat::Capability::Touch) && app.touch.is_none() {
+            app.touch = Some(seat.get_touch(qh, ()));
+        }
+        if capabilities.contains(wl_seat::Capability::Pointer) && app.pointer.is_none() {
+            app.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<WlTouch, ()> for App {
+    fn event(app: &mut Self, _: &WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_touch::Event::Down { id, x, y, .. } => app.pointer_down(Source::Touch(id), x, y),
+            wl_touch::Event::Motion { id, x, y, .. } => app.pointer_moved(Source::Touch(id), x, y),
+            wl_touch::Event::Up { id, .. } => app.pointer_up(Source::Touch(id)),
+            wl_touch::Event::Cancel => app.pointer_cancelled(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for App {
+    fn event(app: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } => app.pointer_at = (surface_x, surface_y),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                app.pointer_at = (surface_x, surface_y);
+                app.pointer_moved(Source::Pointer, surface_x, surface_y);
+            }
+            wl_pointer::Event::Button { button: BTN_LEFT, state: WEnum::Value(state), .. } => match state {
+                wl_pointer::ButtonState::Pressed => app.pointer_down(Source::Pointer, app.pointer_at.0, app.pointer_at.1),
+                wl_pointer::ButtonState::Released => app.pointer_up(Source::Pointer),
+                _ => {}
+            },
+            wl_pointer::Event::Leave { .. } if app.held.as_ref().is_some_and(|held| held.source == Source::Pointer) => {
+                app.pointer_cancelled();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpInputMethodV1, ()> for App {
+    fn event(app: &mut Self, _: &ZwpInputMethodV1, event: zwp_input_method_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let now = app.now();
+        match event {
+            zwp_input_method_v1::Event::Activate { id } => {
+                // After deactivate, or when replaced, a context must be destroyed.
+                if let Some(old) = app.context.replace(id) {
+                    old.destroy();
+                }
+                app.serial = 0;
+                app.visibility.set_active(true, now);
+            }
+            // An older context was destroyed when its successor came.
+            zwp_input_method_v1::Event::Deactivate { context } if app.context.as_ref() == Some(&context) => {
+                app.context = None;
+                app.visibility.set_active(false, now);
+                context.destroy();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(App, ZwpInputMethodV1, [
+        zwp_input_method_v1::EVT_ACTIVATE_OPCODE => (ZwpInputMethodContextV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwpInputMethodContextV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        context: &ZwpInputMethodContextV1,
+        event: zwp_input_method_context_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_input_method_context_v1::Event::CommitState { serial } = event {
+            if app.context.as_ref() == Some(context) {
+                app.serial = serial;
+            }
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, BufferId> for App {
+    fn event(app: &mut Self, _: &WlBuffer, event: wl_buffer::Event, id: &BufferId, _: &Connection, _: &QueueHandle<Self>) {
+        if let (wl_buffer::Event::Release, Some(pool)) = (event, &mut app.pool) {
+            if pool.id == id.pool {
+                pool.slots[id.slot].busy = false;
+            }
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for App {
+    fn event(app: &mut Self, callback: &WlCallback, event: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let (wl_callback::Event::Done { .. }, Some(panel)) = (event, &mut app.panel) {
+            if panel.frame.as_ref().is_some_and(|(pending, _)| pending == callback) {
+                panel.frame = None;
+            }
+        }
+    }
+}
+
+delegate_noop!(App: WlCompositor);
+delegate_noop!(App: ignore WlShm);
+delegate_noop!(App: WlShmPool);
+delegate_noop!(App: ignore WlSurface);
+delegate_noop!(App: WlRegion);
+delegate_noop!(App: ZxdgOutputManagerV1);
+delegate_noop!(App: WpViewporter);
+delegate_noop!(App: WpViewport);
+delegate_noop!(App: WpFractionalScaleManagerV1);
+delegate_noop!(App: ZwpInputPanelV1);
+delegate_noop!(App: ZwpInputPanelSurfaceV1);

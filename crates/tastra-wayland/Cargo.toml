@@ -1,0 +1,23 @@
+[package]
+name = "tastra-wayland"
+description = "Tastra keyboard for Wayland compositors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tastra"
+path = "src/main.rs"
+
+[dependencies]
+tastra-core.workspace = true
+tastra-render.workspace = true
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+
+[dev-dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "server", "unstable", "staging"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }

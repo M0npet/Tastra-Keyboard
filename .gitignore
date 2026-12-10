@@ -13,3 +13,6 @@ __pycache__/
 /packaging/aur/tastra-git/Tastra-Keyboard/
 /packaging/aur/tastra-git/*.pkg.tar.*
 /packaging/aur/tastra-git/*.log
+
+# Rust
+/target/
