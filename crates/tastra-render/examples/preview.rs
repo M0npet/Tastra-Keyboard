@@ -2,7 +2,7 @@
 
 //! Draws the keyboard to a PNG and times it:
 //! `cargo run --release -p tastra-render --example preview -- out.png [width] [scale] [state]`
-//! where state is `en`, `ru`, `symbols` or `popup`.
+//! where state is `en`, `ru`, `symbols`, `popup` or `typing` (a word being typed).
 
 use std::time::Instant;
 
@@ -27,7 +27,7 @@ fn main() {
     let tap = |board: &mut Board, action: Action| {
         let (x, y) = centre(board, action);
         board.down(0, x, y, 0);
-        board.up(0);
+        board.up(0, 0);
     };
     match state.as_str() {
         "ru" => {
@@ -38,6 +38,13 @@ fn main() {
             tap(&mut board, Action::Shift);
         }
         "symbols" => tap(&mut board, Action::Symbols),
+        "typing" => {
+            board.new_field();
+            board.set_surrounding("", 0, 0, 0);
+            for key in ["t", "e", "h"] {
+                tap(&mut board, Action::Text(key.into()));
+            }
+        }
         "popup" => {
             let (x, y) = centre(&board, Action::Text("o".into()));
             board.down(0, x, y, 0);

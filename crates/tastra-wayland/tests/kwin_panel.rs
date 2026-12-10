@@ -75,6 +75,7 @@ impl BufferInfo {
 #[derive(Debug, PartialEq)]
 enum Sent {
     Text(u32, String),
+    Preedit(u32, String, String),
     Keysym(u32, u32, u32),
 }
 
@@ -307,6 +308,9 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for Server {
     ) {
         match request {
             zwp_input_method_context_v1::Request::CommitString { serial, text } => state.sent.push(Sent::Text(serial, text)),
+            zwp_input_method_context_v1::Request::PreeditString { serial, text, commit } => {
+                state.sent.push(Sent::Preedit(serial, text, commit))
+            }
             zwp_input_method_context_v1::Request::Keysym { serial, sym, state: pressed, .. } => {
                 state.sent.push(Sent::Keysym(serial, sym, pressed))
             }
@@ -619,7 +623,7 @@ fn scenario(fractional: bool) {
     assert_eq!(
         h.server.sent,
         vec![
-            text("q"),
+            text("Q"), // a new field starts a sentence
             text("A"),
             text("b"),
             text("h"),
@@ -690,15 +694,18 @@ fn scenario(fractional: bool) {
     assert_eq!(h.server.panels, 2);
     assert_eq!(h.server.inputs.len(), commits, "nothing redrawn either");
 
-    // The field tells its text: a sentence starts, so Shift comes on by itself.
+    // The field tells its text: now the word being typed is composed in the
+    // field's preedit, and Space commits it and holds the space there. After
+    // a commit KWin is told to forget the preedit it would commit itself.
     let sent = h.server.sent.len();
     third.surrounding_text("Hi. ".into(), 4, 4);
-    h.until("the capitals on screen", |s| s.inputs.len() > commits);
-    h.dump("capitals");
     h.tap(ch('k'));
     h.tap(ch('k'));
-    h.until_sent(sent + 2);
-    assert_eq!(h.server.sent[sent..], [Sent::Text(9, "K".into()), Sent::Text(9, "k".into())]);
+    h.tap(Action::Space);
+    h.until_sent(sent + 5);
+    h.dump("composed");
+    let preedit = |s: &str| Sent::Preedit(9, s.into(), s.into());
+    assert_eq!(h.server.sent[sent..], [preedit("K"), preedit("Kk"), Sent::Text(9, "Kk".into()), preedit(""), preedit(" ")]);
 }
 
 trait DeactivateFrom {

@@ -2,10 +2,12 @@
 
 //! The keyboard as the user touches it: fingers down and up, keys held for
 //! their long-press choices, Backspace repeating, Shift coming on by itself
-//! at the start of a sentence. A backend feeds it touches and the clock and
-//! takes what to send and what to redraw.
+//! at the start of a sentence, the strip of suggestions above the keys. What
+//! the keys do to the text is the typing engine's work. A backend feeds the
+//! board touches and the clock and takes what to send and what to redraw.
 
-use crate::capsmode::sentence_caps;
+use crate::engine::Engine;
+pub use crate::engine::{Key, Op};
 use crate::geometry::{Metrics, Placement, Rect};
 use crate::model::{Action, Model, Shift};
 
@@ -19,13 +21,6 @@ pub const LONG_PRESS_MS: u64 = 300;
 const REPEAT_MS: u64 = 75;
 const FAST_REPEAT_MS: u64 = 40;
 const FAST_REPEAT_AFTER: u32 = 12;
-
-/// What the backend sends to the application.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Output {
-    Text(String),
-    Keysym(u32),
-}
 
 /// What the backend has to draw again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,18 +54,27 @@ pub struct Popup {
     pub cell: f32,
 }
 
+/// A word or phrase in the strip above the keys.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chip {
+    pub text: String,
+    pub rect: Rect,
+    /// What Space would put in place of the typed word.
+    pub correction: bool,
+}
+
 #[derive(Default)]
 pub struct Board {
     pub model: Model,
+    pub engine: Engine,
     placement: Option<Placement>,
     held: Option<Held>,
     popup: Option<Popup>,
-    outputs: Vec<Output>,
     dirty: Dirty,
-    /// The text before the cursor, once the application has told it.
-    before_cursor: Option<String>,
-    /// The field is one where capitals must not come by themselves.
-    no_auto_caps: bool,
+    chips: Vec<Chip>,
+    chips_dirty: bool,
+    /// A finger on a chip: the pointer and the chip.
+    held_chip: Option<(i32, usize)>,
     /// Shift is on because a sentence starts, not because it was pressed.
     auto_shift: bool,
 }
@@ -83,6 +87,8 @@ impl Board {
             self.placement = Some(placement);
             self.cancel();
             self.dirty = Dirty::All;
+            self.chips.clear();
+            self.update_chips();
         }
     }
 
@@ -98,9 +104,19 @@ impl Board {
         self.popup.as_ref()
     }
 
+    /// The strip of suggestions.
+    pub fn chips(&self) -> &[Chip] {
+        &self.chips
+    }
+
     /// What to send since the last call.
-    pub fn take_outputs(&mut self) -> Vec<Output> {
-        std::mem::take(&mut self.outputs)
+    pub fn take_outputs(&mut self) -> Vec<Op> {
+        self.engine.take_ops()
+    }
+
+    /// The strip changed since the last call (and not everything with it).
+    pub fn take_chips_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.chips_dirty)
     }
 
     /// What to redraw since the last call.
@@ -132,14 +148,61 @@ impl Board {
         self.placement.as_ref()?.keys.get(key).map(|placed| placed.key.action.clone())
     }
 
+    /// The strip shows what the engine offers now.
+    fn update_chips(&mut self) {
+        let Some(placement) = &self.placement else { return };
+        let engine = &self.engine;
+        let target = engine.autocorrect_target();
+        let mut words = engine.suggestions().iter().map(String::as_str).filter(|word| *word != target);
+        // Gboard: what Space will make of the word stands in the middle.
+        let mut cells: Vec<Option<&str>> =
+            if target.is_empty() { words.take(3).map(Some).collect() } else { vec![words.next(), Some(target), words.next()] };
+        if !engine.phrase_suggestion().is_empty() {
+            cells.push(Some(engine.phrase_suggestion()));
+        }
+        let m = &placement.metrics;
+        let content = (placement.width as f32 * m.content_width_ratio).min(m.max_content_width);
+        let left = (placement.width as f32 - content) / 2.0;
+        let cell = content / cells.len().max(3) as f32;
+        let chips: Vec<Chip> = cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, text)| {
+                let rect = Rect { x: left + index as f32 * cell, y: 0.0, w: cell, h: m.strip_height };
+                text.map(|text| Chip { text: text.to_string(), rect, correction: text == target })
+            })
+            .collect();
+        if chips != self.chips {
+            self.chips = chips;
+            self.chips_dirty = true;
+            self.held_chip = None;
+        }
+    }
+
+    /// After anything that may have changed the text or the cursor.
+    fn after_engine(&mut self) {
+        self.update_auto_shift();
+        self.update_chips();
+    }
+
+    fn chip_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.chips.iter().position(|chip| chip.rect.distance(x, y) == 0.0)
+    }
+
     pub fn down(&mut self, pointer: i32, x: f32, y: f32, now: u64) {
+        self.engine.now = now as i64;
         // A second finger before the first has left: the first key is typed
         // now, as when typing fast with two thumbs.
         self.finish();
+        if let Some(chip) = self.chip_at(x, y) {
+            self.held_chip = Some((pointer, chip));
+            return;
+        }
         let Some(key) = self.placement.as_ref().and_then(|p| p.hit(x, y)) else { return };
         let mut held = Held { pointer, key, since: now, repeat: None, done: false, asked: false };
         if self.action(key) == Some(Action::Backspace) {
-            self.outputs.push(Output::Keysym(KEYSYM_BACKSPACE));
+            self.engine.backspace();
+            self.after_engine();
             held.repeat = Some((now + LONG_PRESS_MS, 0));
             held.done = true;
         }
@@ -148,6 +211,14 @@ impl Board {
     }
 
     pub fn moved(&mut self, pointer: i32, x: f32, y: f32, now: u64) {
+        self.engine.now = now as i64;
+        if let Some((_, chip)) = self.held_chip.filter(|(held, _)| *held == pointer) {
+            // Sliding off a chip takes the tap back.
+            if self.chip_at(x, y) != Some(chip) {
+                self.held_chip = None;
+            }
+            return;
+        }
         let Some(held) = self.held.as_mut().filter(|held| held.pointer == pointer) else { return };
         if let Some(popup) = &mut self.popup {
             // Sliding along the choices picks one.
@@ -171,14 +242,20 @@ impl Board {
         }
     }
 
-    pub fn up(&mut self, pointer: i32) {
-        if self.held.as_ref().is_some_and(|held| held.pointer == pointer) {
+    pub fn up(&mut self, pointer: i32, now: u64) {
+        self.engine.now = now as i64;
+        if let Some((_, chip)) = self.held_chip.take_if(|(held, _)| *held == pointer) {
+            let text = self.chips[chip].text.clone();
+            self.engine.choose_suggestion(&text);
+            self.after_engine();
+        } else if self.held.as_ref().is_some_and(|held| held.pointer == pointer) {
             self.finish();
         }
     }
 
     /// The touch was taken away (a gesture of the compositor): nothing is typed.
     pub fn cancel(&mut self) {
+        self.held_chip = None;
         if let Some(held) = self.held.take() {
             self.mark(held.key);
         }
@@ -193,62 +270,70 @@ impl Board {
         self.mark(held.key);
         if let Some(popup) = self.popup.take() {
             self.dirty = Dirty::All;
-            self.outputs.push(Output::Text(popup.choices[popup.selected].clone()));
-            self.after_text();
+            self.type_text(&popup.choices[popup.selected]);
         } else if !held.done {
             self.type_key(held.key);
         }
     }
 
-    fn after_text(&mut self) {
+    /// A key's text, or a long-press choice: letters build the word, the
+    /// rest ends it.
+    fn type_text(&mut self, text: &str) {
+        if text.chars().next().is_some_and(char::is_alphabetic) {
+            self.engine.type_letter(text);
+        } else {
+            self.engine.type_text(text);
+        }
         if self.model.shift == Shift::Once {
             self.model.consume_shift_after_letter();
             self.auto_shift = false;
             self.relayout();
         }
+        self.after_engine();
     }
 
     fn type_key(&mut self, key: usize) {
         let Some(action) = self.action(key) else { return };
         match action {
-            Action::Text(text) => {
-                self.outputs.push(Output::Text(self.model.cased(&text)));
-                self.after_text();
-            }
-            Action::Space => self.outputs.push(Output::Text(" ".into())),
-            Action::Backspace => self.outputs.push(Output::Keysym(KEYSYM_BACKSPACE)),
-            Action::Enter => self.outputs.push(Output::Keysym(KEYSYM_RETURN)),
+            Action::Text(text) => return self.type_text(&self.model.cased(&text)),
+            Action::Space => self.engine.space(),
+            Action::Backspace => self.engine.backspace(),
+            Action::Enter => self.engine.enter(),
             Action::Shift => {
                 self.model.press_shift();
                 self.auto_shift = false;
-                self.relayout();
+                return self.relayout();
             }
             Action::Symbols => {
                 self.model.toggle_symbols();
                 self.relayout();
-                self.update_auto_shift();
             }
             Action::SymbolPage => {
                 self.model.toggle_symbol_page();
-                self.relayout();
+                return self.relayout();
             }
             Action::Language => {
+                // The word being typed stays, as on a focus change.
+                self.engine.commit_composition();
                 self.model.next_language();
+                self.engine.set_language(self.model.language().code);
                 self.relayout();
-                self.update_auto_shift();
             }
         }
+        self.after_engine();
     }
 
     /// Moves time on: Backspace repeats, a held key opens its choices.
     pub fn tick(&mut self, now: u64) {
+        self.engine.now = now as i64;
         let Some(held) = &mut self.held else { return };
         if let Some((at, count)) = held.repeat {
             if now >= at {
                 let count = count + 1;
                 let step = if count >= FAST_REPEAT_AFTER { FAST_REPEAT_MS } else { REPEAT_MS };
                 held.repeat = Some((now + step, count));
-                self.outputs.push(Output::Keysym(KEYSYM_BACKSPACE));
+                self.engine.backspace();
+                self.after_engine();
             }
             return;
         }
@@ -286,43 +371,54 @@ impl Board {
 
     /// A new text field: nothing is known about it yet.
     pub fn new_field(&mut self) {
-        self.before_cursor = None;
-        self.no_auto_caps = false;
         self.cancel();
-        self.update_auto_shift();
+        self.engine.set_sensitive(false);
+        self.engine.reset_input_context();
+        self.after_engine();
     }
 
-    /// The field's text and the cursor's place in it (a byte offset).
-    pub fn set_surrounding(&mut self, text: &str, cursor: usize) {
-        let mut end = cursor.min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.before_cursor = Some(text[..end].to_string());
-        self.update_auto_shift();
+    /// The text field is gone (its text input was switched off).
+    pub fn leave_field(&mut self, now: u64) {
+        self.engine.now = now as i64;
+        self.engine.remember_composition_before_deactivation();
+        self.new_field();
     }
 
-    /// The field's kind, as `content_type` of text-input-v1 tells it.
+    /// The compositor dropped the composition (the user touched the text or
+    /// focus moved): the text is unknown until the field reports it.
+    pub fn reset(&mut self) {
+        self.engine.reset_composition();
+        self.after_engine();
+    }
+
+    /// The field's text with the cursor and the other end of the selection
+    /// in it (byte offsets).
+    pub fn set_surrounding(&mut self, text: &str, cursor: usize, anchor: usize, now: u64) {
+        self.engine.now = now as i64;
+        self.engine.sync_surrounding(text, cursor, anchor);
+        self.after_engine();
+    }
+
+    /// The field's kind, as `content_type` of text-input-v1 tells it (KWin
+    /// maps a PIN to a password).
     pub fn set_content_type(&mut self, hint: u32, purpose: u32) {
         const LOWERCASE: u32 = 0x8;
         const HIDDEN_TEXT: u32 = 0x40;
         const SENSITIVE_DATA: u32 = 0x80;
-        // digits, number, phone, url, email; password; date, time, datetime, terminal
-        let restricted = matches!(purpose, 2..=6 | 8..=12);
-        self.no_auto_caps = restricted || hint & (LOWERCASE | HIDDEN_TEXT | SENSITIVE_DATA) != 0;
-        self.update_auto_shift();
+        const PASSWORD: u32 = 8;
+        let secure = hint & (HIDDEN_TEXT | SENSITIVE_DATA) != 0 || purpose == PASSWORD;
+        // digits, number, phone, url, email; date, time, datetime, terminal:
+        // not secrets, but never autocorrected, capitalized or learned from.
+        let restricted = matches!(purpose, 2..=6 | 9..=12);
+        self.engine.set_sensitive(secure || restricted);
+        self.engine.auto_capitalization_allowed = hint & LOWERCASE == 0 && !restricted;
+        self.after_engine();
     }
 
     /// Shift comes on at the start of a sentence and goes off again when the
     /// cursor leaves it, unless the user set Shift.
     fn update_auto_shift(&mut self) {
-        let language = self.model.language();
-        let wanted = !self.no_auto_caps
-            && !self.model.symbols_active()
-            && self
-                .before_cursor
-                .as_ref()
-                .is_some_and(|text| sentence_caps(text, false, language.american_typography(), language.german_rules()));
+        let wanted = !self.model.symbols_active() && self.engine.wants_auto_uppercase();
         if wanted && self.model.shift == Shift::Lower {
             self.model.shift = Shift::Once;
             self.auto_shift = true;
@@ -357,11 +453,11 @@ mod tests {
 
     fn tap(board: &mut Board, at: (f32, f32), now: u64) {
         board.down(0, at.0, at.1, now);
-        board.up(0);
+        board.up(0, now);
     }
 
-    fn text(s: &str) -> Output {
-        Output::Text(s.into())
+    fn text(s: &str) -> Op {
+        Op::Commit(s.into())
     }
 
     #[test]
@@ -386,16 +482,16 @@ mod tests {
         b.down(1, h.0, h.1, 0);
         b.down(2, i.0, i.1, 10);
         assert_eq!(b.take_outputs(), [text("h")], "typed when the second thumb lands");
-        b.up(1);
-        b.up(2);
+        b.up(1, 0);
+        b.up(2, 0);
         b.down(0, z.0, z.1, 20);
         b.moved(0, x.0, x.1, 30);
-        b.up(0);
+        b.up(0, 0);
         assert_eq!(b.take_outputs(), [text("i"), text("x")]);
         // A cancelled touch types nothing.
         b.down(0, z.0, z.1, 40);
         b.cancel();
-        b.up(0);
+        b.up(0, 0);
         assert!(b.take_outputs().is_empty());
     }
 
@@ -405,7 +501,7 @@ mod tests {
         let q = letter(&b, "q");
         b.down(0, q.0, q.1, 0);
         assert_eq!(b.take_dirty(), Dirty::Keys(vec![0]));
-        b.up(0);
+        b.up(0, 0);
         assert_eq!(b.take_dirty(), Dirty::Keys(vec![0]));
         let shift = centre(&b, |a| *a == Action::Shift);
         tap(&mut b, shift, 0);
@@ -417,7 +513,7 @@ mod tests {
         let mut b = board();
         let back = centre(&b, |a| *a == Action::Backspace);
         b.down(0, back.0, back.1, 1000);
-        assert_eq!(b.take_outputs(), [Output::Keysym(KEYSYM_BACKSPACE)]);
+        assert_eq!(b.take_outputs(), [Op::Key(Key::Backspace)]);
         assert_eq!(b.deadline(), Some(1300));
         b.tick(1299);
         assert!(b.take_outputs().is_empty());
@@ -431,7 +527,7 @@ mod tests {
         }
         assert_eq!(times[..11], [75; 11]);
         assert_eq!(times[11..], [40; 3]);
-        b.up(0);
+        b.up(0, 0);
         assert!(b.take_outputs().is_empty(), "nothing more on release");
         assert_eq!(b.deadline(), None);
     }
@@ -451,7 +547,7 @@ mod tests {
         assert!(popup.rect.y >= 0.0 && popup.rect.y + popup.rect.h <= e.1);
         assert_eq!(b.deadline(), None);
         // Lifting at once takes the first choice.
-        b.up(0);
+        b.up(0, 0);
         assert_eq!(b.take_outputs(), [text("3")]);
         assert!(b.popup().is_none());
         // Sliding along the row picks another; past its end, the last.
@@ -462,8 +558,10 @@ mod tests {
         assert_eq!(b.popup().unwrap().selected, 2);
         b.moved(0, popup.rect.x + 5000.0, e.1, 1500);
         assert_eq!(b.popup().unwrap().selected, 4);
-        b.up(0);
-        assert_eq!(b.take_outputs(), [text("ë")]);
+        b.up(0, 0);
+        // A field that tells nothing about its text: after "3" a sentence
+        // still starts, as in the Qt version.
+        assert_eq!(b.take_outputs(), [text("Ë")]);
     }
 
     #[test]
@@ -473,7 +571,7 @@ mod tests {
         b.down(0, space.0, space.1, 0);
         b.tick(400);
         assert!(b.popup().is_none());
-        b.up(0);
+        b.up(0, 0);
         assert_eq!(b.take_outputs(), [text(" ")]);
         // The full stop has the punctuation of Gboard.
         let stop = letter(&b, ".");
@@ -503,7 +601,7 @@ mod tests {
         let (z, sharp) = (letter(&b, "z"), letter(&b, "ü"));
         tap(&mut b, z, 0);
         tap(&mut b, sharp, 0);
-        assert_eq!(b.take_outputs(), [text("1"), text("π"), text("z"), text("ü")]);
+        assert_eq!(b.take_outputs(), [text("1"), text("π"), text("Z"), text("ü")], "the first letter of the field");
         // Three more presses of the globe come back to English.
         for _ in 0..3 {
             let globe = centre(&b, |a| *a == Action::Language);
@@ -515,30 +613,34 @@ mod tests {
     #[test]
     fn shift_comes_on_at_the_start_of_a_sentence() {
         let mut b = board();
-        assert_eq!(b.model.shift, Shift::Lower, "nothing known about the field: no capital");
-        b.set_surrounding("", 0);
+        b.new_field();
+        assert_eq!(b.model.shift, Shift::Once, "a new field starts a sentence");
+        b.set_surrounding("", 0, 0, 0);
         assert_eq!(b.model.shift, Shift::Once);
         let q = letter(&b, "q");
         tap(&mut b, q, 0);
         assert_eq!(b.take_outputs(), [text("Q")]);
-        b.set_surrounding("Q", 1);
+        b.set_surrounding("Q", 1, 1, 5);
         assert_eq!(b.model.shift, Shift::Lower);
-        b.set_surrounding("Qed. ", 5);
+        // The user puts the cursor elsewhere: KWin resets the keyboard, the
+        // field reports where the cursor is.
+        b.reset();
+        b.set_surrounding("Qed. ", 5, 5, 1000);
         assert_eq!(b.model.shift, Shift::Once);
         // The cursor goes back into the word: the capital is withdrawn.
-        b.set_surrounding("Qed. ", 2);
+        b.set_surrounding("Qed. ", 2, 2, 2000);
         assert_eq!(b.model.shift, Shift::Lower);
         // A Shift the user set stays.
         let shift = centre(&b, |a| *a == Action::Shift);
-        tap(&mut b, shift, 0);
-        b.set_surrounding("Qed. ", 3);
+        tap(&mut b, shift, 2000);
+        b.set_surrounding("Qed. ", 3, 3, 3000);
         assert_eq!(b.model.shift, Shift::Once);
         // Caps lock is left alone.
-        tap(&mut b, shift, 0);
-        b.set_surrounding("Qed. ", 5);
+        tap(&mut b, shift, 3000);
+        b.set_surrounding("Qed. ", 5, 5, 4000);
         assert_eq!(b.model.shift, Shift::Lock);
         // A cursor inside a multi-byte letter does not break anything.
-        b.set_surrounding("Її", 1);
+        b.set_surrounding("Її", 1, 1, 5000);
     }
 
     #[test]
@@ -546,15 +648,104 @@ mod tests {
         for (hint, purpose) in [(0, 8), (0, 5), (0, 6), (0, 12), (0x8, 0), (0x40, 0), (0x80, 0)] {
             let mut b = board();
             b.set_content_type(hint, purpose);
-            b.set_surrounding("", 0);
+            b.set_surrounding("", 0, 0, 0);
             assert_eq!(b.model.shift, Shift::Lower, "hint {hint:#x} purpose {purpose}");
         }
         let mut b = board();
-        b.set_surrounding("", 0);
+        b.set_surrounding("", 0, 0, 0);
         b.set_content_type(0, 8);
         assert_eq!(b.model.shift, Shift::Lower, "withdrawn when the field turns out to be a password");
         b.new_field();
-        b.set_surrounding("", 0);
+        b.set_surrounding("", 0, 0, 0);
         assert_eq!(b.model.shift, Shift::Once);
+    }
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+
+    fn board() -> Board {
+        let mut board = Board::default();
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.new_field();
+        board.set_surrounding("", 0, 0, 0);
+        board.take_dirty();
+        board.take_chips_dirty();
+        board
+    }
+
+    fn tap(board: &mut Board, find: impl Fn(&Action) -> bool, now: u64) {
+        let rect = board.placement().unwrap().keys.iter().find(|placed| find(&placed.key.action)).unwrap().rect;
+        board.down(0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, now);
+        board.up(0, now);
+    }
+
+    fn type_keys(board: &mut Board, keys: &str, now: &mut u64) {
+        for c in keys.chars() {
+            *now += 200;
+            match c {
+                ' ' => tap(board, |a| *a == Action::Space, *now),
+                c => tap(board, |a| matches!(a, Action::Text(text) if text.to_lowercase() == c.to_string()), *now),
+            }
+        }
+    }
+
+    fn commit(s: &str) -> Op {
+        Op::Commit(s.into())
+    }
+
+    fn preedit(s: &str) -> Op {
+        Op::Preedit(s.into())
+    }
+
+    #[test]
+    fn a_word_is_composed_corrected_and_followed_by_a_held_space() {
+        let mut b = board();
+        let mut now = 0;
+        type_keys(&mut b, "teh", &mut now);
+        // The first letter of an empty paragraph is committed, the rest composed.
+        assert_eq!(b.take_outputs(), [commit("T"), preedit("e"), preedit("eh")]);
+        let chips: Vec<&str> = b.chips().iter().map(|chip| chip.text.as_str()).collect();
+        assert_eq!(chips, ["The"], "what Space will make of it");
+        assert!(b.chips()[0].correction);
+        assert!(b.take_chips_dirty());
+        type_keys(&mut b, " ", &mut now);
+        assert_eq!(b.take_outputs(), [preedit("he ")], "corrected, still revertible");
+        type_keys(&mut b, " ", &mut now);
+        assert_eq!(b.take_outputs(), [commit("he"), preedit(". ")], "two spaces make a full stop");
+        assert_eq!(b.model.shift, Shift::Once, "and a capital follows");
+        type_keys(&mut b, "a", &mut now);
+        assert_eq!(b.take_outputs(), [commit(". "), preedit("A")]);
+        assert_eq!(b.model.shift, Shift::Lower);
+    }
+
+    #[test]
+    fn a_chip_is_typed_when_tapped() {
+        let mut b = board();
+        let mut now = 0;
+        type_keys(&mut b, "th", &mut now);
+        b.take_outputs();
+        let chip = b.chips().iter().find(|chip| chip.text == "That").expect("completions of the core words").rect;
+        let (x, y) = (chip.x + chip.w / 2.0, chip.y + chip.h / 2.0);
+        // Sliding off the chip takes the tap back.
+        b.down(0, x, y, 1000);
+        b.moved(0, x, y + 200.0, 1010);
+        b.up(0, 1020);
+        assert!(b.take_outputs().is_empty());
+        b.down(0, x, y, 2000);
+        b.up(0, 2010);
+        assert_eq!(b.take_outputs(), [commit("hat"), preedit(" ")]);
+        assert_eq!(b.engine.previous_word(), "that");
+    }
+
+    #[test]
+    fn passwords_are_typed_plainly() {
+        let mut b = board();
+        b.set_content_type(0, 8);
+        let mut now = 0;
+        type_keys(&mut b, "teh ", &mut now);
+        assert_eq!(b.take_outputs(), [commit("t"), commit("e"), commit("h"), commit(" ")]);
+        assert!(b.chips().is_empty());
     }
 }

@@ -5,7 +5,9 @@
 
 pub mod board;
 pub mod capsmode;
+pub mod engine;
 pub mod geometry;
+pub mod lexicon;
 pub mod model;
 pub mod reveal;
 pub mod visibility;

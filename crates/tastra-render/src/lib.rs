@@ -101,7 +101,53 @@ impl Renderer {
         for (index, key) in placement.keys.iter().enumerate() {
             self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         }
+        self.strip(&mut pixmap, board, scale);
         self.popup(&mut pixmap, board, scale);
+    }
+
+    /// Redraws the strip of suggestions. Returns the pixels that changed.
+    pub fn draw_strip(&self, canvas: &mut Canvas, board: &Board, scale: f32) -> Option<PixelRect> {
+        let height = ((board.placement()?.metrics.strip_height * scale).ceil() as u32).min(canvas.height);
+        let area = PixelRect { x: 0, y: 0, w: canvas.width, h: height };
+        let mut pixmap = PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height)?;
+        pixmap.fill_rect(
+            Rect::from_xywh(0.0, 0.0, area.w as f32, area.h as f32)?,
+            &paint(self.theme.background),
+            Transform::identity(),
+            None,
+        );
+        self.strip(&mut pixmap, board, scale);
+        Some(area)
+    }
+
+    /// The words above the keys: what Space will make of the typed word in
+    /// the accent colour, thin lines between the words.
+    fn strip(&self, pixmap: &mut PixmapMut, board: &Board, scale: f32) {
+        let (Some(placement), Some(font)) = (board.placement(), &self.font) else { return };
+        let to_pixels = Transform::from_scale(scale, scale);
+        let size = placement.metrics.font_size * 0.78;
+        let first = board.chips().first().map_or(0.0, |chip| chip.rect.x);
+        for chip in board.chips() {
+            let r = chip.rect;
+            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let ink = if chip.correction { self.theme.accent } else { self.theme.text };
+            if let Some(mut outline) = font.text(&chip.text, size, cx, cy) {
+                // A long phrase is drawn smaller, so that it stays in its cell.
+                let room = r.w - 20.0;
+                if outline.bounds().width() > room {
+                    match font.text(&chip.text, size * room / outline.bounds().width(), cx, cy) {
+                        Some(smaller) => outline = smaller,
+                        None => continue,
+                    }
+                }
+                pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, to_pixels, None);
+            }
+            if r.x > first {
+                if let Some(line) = Rect::from_xywh(r.x - 0.5, r.y + r.h * 0.3, 1.0, r.h * 0.4) {
+                    pixmap.fill_rect(line, &paint(self.theme.special_key), to_pixels, None);
+                }
+            }
+        }
     }
 
     /// Redraws one key. Returns the pixels that changed.

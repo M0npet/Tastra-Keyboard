@@ -16,7 +16,7 @@ use std::error::Error;
 use std::os::fd::AsRawFd;
 use std::time::Instant;
 
-use tastra_core::board::{Board, Dirty, Output};
+use tastra_core::board::{Board, Dirty, Key, Op, KEYSYM_BACKSPACE, KEYSYM_RETURN};
 use tastra_core::geometry::Metrics;
 use tastra_core::reveal::{plasma_duration_ms, Reveal};
 use tastra_core::visibility::Visibility;
@@ -148,6 +148,8 @@ struct App {
     context: Option<ZwpInputMethodContextV1>,
     /// From `commit_state`; goes back with everything sent.
     serial: u32,
+    /// KWin has the text of a preedit to commit by itself.
+    kwin_holds_preedit: bool,
 
     board: Board,
     renderer: Renderer,
@@ -194,6 +196,7 @@ impl App {
             pointer_at: (0.0, 0.0),
             context: None,
             serial: 0,
+            kwin_holds_preedit: false,
             board: Board::default(),
             renderer: Renderer::new(font),
             visibility: Visibility::default(),
@@ -274,6 +277,7 @@ impl App {
         if !same_size || self.scale != scale {
             self.scale = scale;
             self.board.take_dirty();
+            self.board.take_chips_dirty();
             self.draw_all();
         }
         self.sync();
@@ -281,22 +285,72 @@ impl App {
 
     /// Sends what the board typed and draws what it changed.
     fn sync(&mut self) {
-        for output in self.board.take_outputs() {
+        for op in self.board.take_outputs() {
             let Some(context) = &self.context else { continue };
-            match output {
-                Output::Text(text) => context.commit_string(self.serial, text),
-                Output::Keysym(sym) => {
+            match op {
+                Op::Commit(text) => {
+                    context.commit_string(self.serial, text);
+                    // KWin (inputmethod.cpp) keeps the commit argument of the
+                    // last preedit_string and commits it itself when the user
+                    // touches the text window, presses a hardware key or
+                    // focus moves; a commit_string does not clear it. Without
+                    // this, "hello" + "." and a tap in the text typed "hello"
+                    // a second time.
+                    if std::mem::take(&mut self.kwin_holds_preedit) {
+                        context.preedit_cursor(0);
+                        context.preedit_string(self.serial, String::new(), String::new());
+                    }
+                }
+                Op::Preedit(text) => {
+                    // KWin applies the cursor (bytes) on the next
+                    // preedit_string.
+                    context.preedit_cursor(text.len() as i32);
+                    self.kwin_holds_preedit = !text.is_empty();
+                    context.preedit_string(self.serial, text.clone(), text);
+                }
+                // KWin maps (index, length) to text-input-v3 (before, after)
+                // as before = -index, after = index + length; the client
+                // applies it together with the commit_string that follows.
+                Op::Delete { before, after } => context.delete_surrounding_text(-(before as i32), (before + after) as u32),
+                Op::Key(key) => {
+                    let sym = match key {
+                        Key::Backspace => KEYSYM_BACKSPACE,
+                        Key::Return => KEYSYM_RETURN,
+                    };
                     let time = self.now() as u32;
                     context.keysym(self.serial, time, sym, 1, 0);
                     context.keysym(self.serial, time, sym, 0, 0);
                 }
             }
         }
+        let strip = self.board.take_chips_dirty();
         match self.board.take_dirty() {
-            Dirty::Nothing => {}
+            Dirty::All => return self.draw_all(),
             Dirty::Keys(keys) => keys.into_iter().for_each(|key| self.draw_key(key)),
-            Dirty::All => self.draw_all(),
+            Dirty::Nothing => {}
         }
+        // The choices of a held key lie over the strip; everything is drawn
+        // again when they close.
+        if strip && self.board.popup().is_none() {
+            self.draw_strip();
+        }
+    }
+
+    fn draw_strip(&mut self) {
+        let Some(canvas) = &mut self.canvas else { return };
+        let Some(rect) = self.renderer.draw_strip(canvas, &self.board, self.scale as f32 / 120.0) else { return };
+        self.changed(rect);
+    }
+
+    /// A part of the picture was drawn again.
+    fn changed(&mut self, rect: tastra_render::PixelRect) {
+        if let Some(pool) = &mut self.pool {
+            pool.mark_stale(rect);
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.damage = Some(panel.damage.map_or(rect, |old| old.union(rect)));
+        }
+        self.needs_frame = true;
     }
 
     fn draw_all(&mut self) {
@@ -314,13 +368,7 @@ impl App {
     fn draw_key(&mut self, key: usize) {
         let Some(canvas) = &mut self.canvas else { return };
         let Some(rect) = self.renderer.draw_key(canvas, &self.board, key, self.scale as f32 / 120.0) else { return };
-        if let Some(pool) = &mut self.pool {
-            pool.mark_stale(rect);
-        }
-        if let Some(panel) = &mut self.panel {
-            panel.damage = Some(panel.damage.map_or(rect, |old| old.union(rect)));
-        }
-        self.needs_frame = true;
+        self.changed(rect);
     }
 
     /// Brings the panel in line with the state: called before every wait.
@@ -521,7 +569,7 @@ impl App {
     }
 
     fn pointer_up(&mut self, pointer: i32) {
-        self.board.up(pointer);
+        self.board.up(pointer, self.now());
         self.sync();
     }
 
@@ -650,12 +698,14 @@ impl Dispatch<ZwpInputMethodV1, ()> for App {
                     old.destroy();
                 }
                 app.serial = 0;
+                app.kwin_holds_preedit = false;
                 app.board.new_field();
                 app.visibility.set_active(true, now);
             }
             // An older context was destroyed when its successor came.
             zwp_input_method_v1::Event::Deactivate { context } if app.context.as_ref() == Some(&context) => {
                 app.context = None;
+                app.board.leave_field(now);
                 app.visibility.set_active(false, now);
                 context.destroy();
             }
@@ -682,7 +732,15 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
         }
         match event {
             zwp_input_method_context_v1::Event::CommitState { serial } => app.serial = serial,
-            zwp_input_method_context_v1::Event::SurroundingText { text, cursor, .. } => app.board.set_surrounding(&text, cursor as usize),
+            zwp_input_method_context_v1::Event::SurroundingText { text, cursor, anchor } => {
+                app.board.set_surrounding(&text, cursor as usize, anchor as usize, app.now())
+            }
+            // The user touched the text or focus moved: KWin has committed
+            // the composition itself.
+            zwp_input_method_context_v1::Event::Reset => {
+                app.kwin_holds_preedit = false;
+                app.board.reset();
+            }
             zwp_input_method_context_v1::Event::ContentType { hint, purpose } => app.board.set_content_type(hint, purpose),
             _ => {}
         }

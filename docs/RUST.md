@@ -9,7 +9,7 @@ that the data in `data/` and the Qt tests can be carried over.
 
 | Crate | What it is |
 | --- | --- |
-| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no dependencies. |
+| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`, in progress), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no dependencies. |
 | `crates/tastra-render` | Draws the keyboard on the CPU with tiny-skia, straight into the `wl_shm` pixel format. Letters are glyph outlines from the system font (ttf-parser). |
 | `crates/tastra-wayland` | The program `tastra`. One module per kind of compositor: `kwin` (`zwp_input_method_v1` + `zwp_input_panel_v1`). wlroots (`layer-shell` + `input-method-v2`) comes next. |
 
@@ -32,12 +32,29 @@ two KWin protocols, and without it the program links only to libc.
 - Touch (two-thumb rollover, sliding to a neighbour) and mouse.
 - The slide in and out, as in 0.7.22: 200 ms times Plasma's animation speed,
   the application rises with the panel; 250 ms of grace before hiding.
-- An empty strip above the keys, where the suggestions will be.
+- Typing as in the Qt version (`engine`): the word being typed is composed
+  in the field's preedit; Space corrects it and holds the space, Backspace
+  right after gives back what was typed; two Spaces make ". "; punctuation
+  swaps with the held space ("word ," -> "word, "); Backspace into a word
+  takes it up again; typing on an old word composes it again; a word
+  composed when Firefox switches its text input off and on is put back.
+  Password, address, number and terminal fields are typed plainly.
+- The strip above the keys: completions of the word, what Space will make of
+  it (in the accent colour, in the middle), the next word, the phrase the
+  user habitually types next. Tap to take one.
+- Words so far: the built-in core words and typos of en/de/uk/ru and what
+  the user typed in this run (kept in memory only).
 
-Not yet: composing words (preedit), suggestions, autocorrection, next word,
-learning, swipe typing, double-space full stop, emoji, clipboard, editing
-panel, voice, settings and their storage (languages, layouts, themes), split
-and one-handed layouts, Morse, sounds, interface translations.
+The engine is tested against a model of a GTK 3 / Firefox text field behind
+KWin (`crates/tastra-core/tests/clientsim.rs`, port of `tst_clientsim.cpp`):
+13 of its 15 scenarios; the other two wait for the glide decoder and the
+voice command parser.
+
+Not yet: frequency lists and bundled word pairs, the spelling dictionary,
+corrections by key distance, storing what was learned, swipe typing from the
+finger's path, wrong-layout detection, emoji, clipboard, editing panel,
+voice, settings and their storage (languages, layouts, themes), split and
+one-handed layouts, Morse, sounds, interface translations.
 
 ## How it stays light
 
