@@ -89,6 +89,7 @@ offline alternative is named where one exists).
 | Translate | ☁️ (an offline alternative exists: Firefox Translations / Bergamot models; large) |
 | Google search, Lens | ☁️ |
 | Hide keyboard | ✅ |
+| Keyboard slides in and out; the app moves with it (Android animates the IME window) | ✅ 0.7.22 (input region grows with the slide, so KWin resizes the app step by step; Plasma animation speed; can be turned off) |
 
 ## Voice
 

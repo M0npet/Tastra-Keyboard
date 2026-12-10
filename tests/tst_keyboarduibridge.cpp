@@ -1160,6 +1160,8 @@ private Q_SLOTS:
             bridge.keyFeedback();                  // silent and harmless while off
             bridge.setKeySound(true);
             bridge.setGlideTrail(false);
+            QVERIFY(bridge.panelSlide());          // slides in and out by default
+            bridge.setPanelSlide(false);
             bridge.keyFeedback();                  // must not crash without an audio device
             for (const QString &kind : {QStringLiteral("space"), QStringLiteral("delete"), QStringLiteral("return"),
                                         QStringLiteral("unknown")})
@@ -1175,6 +1177,8 @@ private Q_SLOTS:
         reloaded.cycleKeySoundVolume();
         QCOMPARE(reloaded.keySoundVolume(), 15);
         QVERIFY(!reloaded.glideTrail());
+        QVERIFY(!reloaded.panelSlide());
+        reloaded.setPanelSlide(true);
         QVERIFY(reloaded.nextWordSuggestions());                     // Gboard: on by default
         reloaded.setNextWordSuggestions(false);
         Tastra::KeyboardUiBridge again(controller, model);

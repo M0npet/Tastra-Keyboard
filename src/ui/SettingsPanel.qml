@@ -476,6 +476,12 @@ Flickable {
             PanelButton { id: glideTrailButton; width: root.portrait ? 170 : 150; label: keyboardBridge.glideTrail ? qsTr("On") : qsTr("Off"); onTriggered: keyboardBridge.setGlideTrail(!keyboardBridge.glideTrail) }
         }
 
+        Row {
+            width: parent.width; spacing: 12
+            Text { width: parent.width - panelSlideButton.width - parent.spacing; height: panelSlideButton.height; verticalAlignment: Text.AlignVCenter; text: qsTr("Slide in and out"); color: root.textColor; font.pixelSize: root.portrait ? 17 : 15 }
+            PanelButton { id: panelSlideButton; width: root.portrait ? 170 : 150; label: keyboardBridge.panelSlide ? qsTr("On") : qsTr("Off"); onTriggered: keyboardBridge.setPanelSlide(!keyboardBridge.panelSlide) }
+        }
+
         Text {
             objectName: "settingsSection_Clipboard"
             width: parent.width

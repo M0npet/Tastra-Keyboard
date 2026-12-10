@@ -2037,3 +2037,22 @@ valid word (2000 frequent, ~700 rare) is changed: 0 throughout.
   so a wrong guess falls back to dictation.
 - Dutch "voeg X in voor Y" / "voeg X voor Y in": the particle is dropped on
   either side.
+
+## 2026-12-10 — 0.7.22 smooth slide in and out
+
+- Reported on the tablet: the application window jumps when the keyboard
+  appears. Cause (KWin source): `InputMethod::updateInputPanelState` hands
+  the panel's frame geometry to the focused window on every change, and
+  `Window::setVirtualKeyboardGeometry` resizes it at once; the panel's frame
+  is its input region (`InputPanelV1Window::resetPosition`).
+- Fix: the QML root is now `KeyboardShell.qml`, which slides the keyboard up
+  inside a full-height window, and `PanelReveal` sets the window mask
+  (= Wayland input region) to the part that is shown, so KWin moves the
+  application step by step. Qt re-applies `window()->mask()` when the
+  surface is created again on show (`QWaylandWindow::initWindow`), so a
+  hidden window comes back with a 1 px region and grows from there.
+- Duration: 200 ms × `kdeglobals [KDE] AnimationDurationFactor` (0 = off,
+  capped at ×4). Settings → "Slide in and out" turns it off.
+- Not tried on real KWin here (Qt 6.4 sandbox, offscreen): 23/23,
+  ASan + UBSan 23/23. Whether each region change reaches KWin smoothly at
+  the tablet's refresh rate is for the tablet test (TEST-PLAN 83).

@@ -116,6 +116,7 @@ KeyboardUiBridge::KeyboardUiBridge(
     }
     m_keySound = canPlayKeySound() && settings.value(QStringLiteral("keySound"), false).toBool();
     m_glideTrail = settings.value(QStringLiteral("glideTrail"), true).toBool();
+    m_panelSlide = settings.value(QStringLiteral("panelSlide"), true).toBool();
     m_longPressDelay = qBound(150, settings.value(QStringLiteral("longPressDelay"), 300).toInt(), 1000);
     m_keySoundVolume = qBound(10, settings.value(QStringLiteral("keySoundVolume"), 35).toInt(), 100);
     m_autoSpaceAfterPunctuation = settings.value(QStringLiteral("autoSpaceAfterPunctuation"), false).toBool();
@@ -689,6 +690,7 @@ void KeyboardUiBridge::setNextWordSuggestions(bool enabled)
 }
 bool KeyboardUiBridge::keySound() const { return m_keySound; }
 bool KeyboardUiBridge::glideTrail() const { return m_glideTrail; }
+bool KeyboardUiBridge::panelSlide() const { return m_panelSlide; }
 
 bool KeyboardUiBridge::canPlayKeySound() const
 {
@@ -713,6 +715,14 @@ void KeyboardUiBridge::setGlideTrail(bool enabled)
     if (m_glideTrail == enabled) return;
     m_glideTrail = enabled;
     persistPreference(QStringLiteral("glideTrail"), enabled);
+    Q_EMIT uiPreferencesChanged();
+}
+
+void KeyboardUiBridge::setPanelSlide(bool enabled)
+{
+    if (m_panelSlide == enabled) return;
+    m_panelSlide = enabled;
+    persistPreference(QStringLiteral("panelSlide"), enabled);
     Q_EMIT uiPreferencesChanged();
 }
 

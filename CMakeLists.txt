@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     Tastra
-    VERSION 0.7.21
+    VERSION 0.7.22
     DESCRIPTION "Privacy-first customizable virtual keyboard for Wayland"
     LANGUAGES C CXX
 )
@@ -209,6 +209,7 @@ add_library(tastra-app STATIC
     src/app/keyboardlayoutmetrics.cpp
     src/app/tracelog.cpp
     src/app/panelvisibility.cpp
+    src/app/panelreveal.cpp
     src/app/keyboardhider.cpp
     src/app/voicecontroller.cpp
     src/app/uitranslator.cpp
@@ -254,6 +255,10 @@ set_source_files_properties(
 )
 
 set_source_files_properties(
+    src/ui/KeyboardShell.qml
+    PROPERTIES QT_RESOURCE_ALIAS KeyboardShell.qml
+)
+set_source_files_properties(
     src/ui/PanelButton.qml
     PROPERTIES QT_RESOURCE_ALIAS PanelButton.qml
 )
@@ -296,6 +301,7 @@ qt_add_resources(
     PREFIX "/tastra"
     FILES
         src/ui/Main.qml
+        src/ui/KeyboardShell.qml
         src/ui/PanelButton.qml
         src/ui/ClipboardPanel.qml
         src/ui/EmojiPanel.qml

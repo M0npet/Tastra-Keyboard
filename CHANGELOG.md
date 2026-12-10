@@ -4,6 +4,12 @@ Version numbers were reset on 2026-10-05: the project is about half-way to a
 finished keyboard, so the builds that were numbered 0.5.0–1.4.0 are now the
 internal builds 0.4.1–0.4.13, and the current state is 0.5.0.
 
+## 0.7.22
+- The keyboard slides in and out (200 ms, scaled by Plasma's animation
+  speed; instant when Plasma's animations are off). KWin pushes the
+  application window up along with it instead of in one jump.
+  Settings → "Slide in and out" turns it off.
+
 ## 0.7.21
 - Voice commands and voice edits also in Spanish, French, Italian,
   Portuguese, Polish and Dutch ("borra todo", "remplace demain par lundi",

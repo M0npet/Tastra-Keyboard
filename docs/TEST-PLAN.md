@@ -121,3 +121,6 @@ keyboard. On any problem send `~/.local/state/tastra/trace.log`.
 ## Q. More languages (0.7.19)
 81. Settings → Languages: turn on Español and Français; run `tastra-dictionaries`. Long-press the globe: both are listed. Spanish: the ñ key, `cancion` + Space → `canción`, `graci` offers `gracias`; long-press `a`: á à ä â. French: AZERTY with an apostrophe key, `cest` + Space → `c'est`, `tres` → `très`; Settings → Letter layout offers QWERTY. Turn them off again: the globe goes back to the four.
 82. Morse code layout, Settings → Morse: key repeat On: hold the dot key: dots keep coming until you let go; Off: a hold is one dot.
+
+## R. Slide in and out (0.7.22)
+83. In Kate, tap the text: the keyboard slides up from the bottom edge and Kate's window shrinks along with it, without a jump. Tap outside / hide: it slides down, then Kate grows back. Tap in and out quickly: it turns round mid-way, nothing flickers. Settings → Slide in and out Off: appears and goes at once. System Settings → animation speed at "Instant": also at once.

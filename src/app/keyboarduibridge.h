@@ -141,6 +141,7 @@ class KeyboardUiBridge final : public QObject
     Q_PROPERTY(int keySoundVolume READ keySoundVolume NOTIFY uiPreferencesChanged)
     Q_PROPERTY(bool canPlayKeySound READ canPlayKeySound CONSTANT)
     Q_PROPERTY(bool glideTrail READ glideTrail WRITE setGlideTrail NOTIFY uiPreferencesChanged)
+    Q_PROPERTY(bool panelSlide READ panelSlide WRITE setPanelSlide NOTIFY uiPreferencesChanged)
     Q_PROPERTY(bool emojiSuggestionsEnabled READ emojiSuggestionsEnabled WRITE setEmojiSuggestionsEnabled NOTIFY typingPreferencesChanged)
     Q_PROPERTY(bool nextWordSuggestions READ nextWordSuggestions WRITE setNextWordSuggestions NOTIFY typingPreferencesChanged)
     Q_PROPERTY(bool phraseSuggestions READ phraseSuggestions WRITE setPhraseSuggestions NOTIFY typingPreferencesChanged)
@@ -235,6 +236,7 @@ public:
     bool keySound() const;
     bool canPlayKeySound() const;
     bool glideTrail() const;
+    bool panelSlide() const;
     bool autoSpaceAfterPunctuation() const;
     bool emojiRow() const;
     QStringList recentEmojis() const;
@@ -459,6 +461,7 @@ public:
     int keySoundVolume() const;
     Q_INVOKABLE void cycleKeySoundVolume();
     Q_INVOKABLE void setGlideTrail(bool enabled);
+    Q_INVOKABLE void setPanelSlide(bool enabled);
     // The key's sound: "space", "delete", "return" or a letter key's click
     // (LatinIME plays a different system sound for each).
     Q_INVOKABLE void keyFeedback(const QString &kind = QString());
@@ -583,6 +586,7 @@ private:
     int m_longPressDelay = 300;
     int m_keySoundVolume = 35;
     bool m_glideTrail = true;
+    bool m_panelSlide = true;
     QHash<QString, QSoundEffect *> m_keySounds;   // created on first use only
     bool m_autoSpaceAfterPunctuation = false;
     bool m_emojiRow = false;

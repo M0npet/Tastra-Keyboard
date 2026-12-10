@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "keyboardhider.h"
+#include "panelreveal.h"
+
+#include <QQuickItem>
 #include "keyboarduibridge.h"
 #ifdef TASTRA_DATA_CONTROL
 #include "platform/kwin/datacontrolclipboard.h"
@@ -88,7 +91,8 @@ int main(int argc, char **argv)
         bridge.setKeyChordSender(nullptr);
         bridge.setSystemClipboard(nullptr);
     });
-    view.setSource(QUrl(QStringLiteral("qrc:/tastra/Main.qml")));
+    view.setSource(QUrl(QStringLiteral("qrc:/tastra/KeyboardShell.qml")));
+    if (QObject *shell = view.rootObject()) shell->setProperty("duration", Tastra::PanelReveal::plasmaDuration(200));
 
     if (view.status() == QQuickView::Error) {
         return 2;
@@ -129,8 +133,8 @@ int main(int argc, char **argv)
     bridge.setKeyboardHider(&hider);
 
     Tastra::PanelVisibility panel;
-    QObject::connect(&panel, &Tastra::PanelVisibility::visibleChanged, &view,
-                     [&view](bool visible) { view.setVisible(visible); });
+    // The keyboard slides in and out; KWin moves the application with it.
+    Tastra::PanelReveal reveal(&view, &panel);
 
     QObject::connect(
         &inputMethod,
@@ -145,7 +149,6 @@ int main(int argc, char **argv)
         });
 
     panel.setActive(inputMethod.hasContext());
-    view.setVisible(panel.visible());
 
     return app.exec();
 }

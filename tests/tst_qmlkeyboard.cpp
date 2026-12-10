@@ -5,6 +5,11 @@
 // behaviour that unit tests of the bridge alone cannot observe.
 
 #include <QtTest/QTest>
+#include <algorithm>
+#include <QDir>
+#include <QFileInfo>
+#include "app/panelvisibility.h"
+#include "app/panelreveal.h"
 #include <QMimeData>
 #include <QBuffer>
 #include <QFile>
@@ -758,6 +763,103 @@ private Q_SLOTS:
         QTRY_VERIFY(!dot->isVisible());
         bridge.toggleSymbols();
         QTRY_VERIFY(dot->isVisible());
+    }
+
+    void thePanelSlidesInAndOutAndKWinSeesWhatIsShown()
+    {
+        // KWin places an input panel by its input region and resizes the
+        // application above to fit it: the region grows with the slide, so
+        // the application is pushed up step by step, not in one jump.
+        FakeBackend backend;
+        Tastra::KeyboardController controller(backend);
+        Tastra::KeyboardModel model;
+        Tastra::KeyboardUiBridge bridge(controller, model);
+        QQuickView view;
+        view.setColor(Qt::transparent);
+        view.setResizeMode(QQuickView::SizeViewToRootObject);
+        view.rootContext()->setContextProperty(QStringLiteral("keyboardBridge"), &bridge);
+        const QString shellQml = QFileInfo(QStringLiteral(TASTRA_MAIN_QML)).absolutePath() + QStringLiteral("/KeyboardShell.qml");
+        view.setSource(QUrl::fromLocalFile(shellQml));
+        QCOMPARE(view.status(), QQuickView::Ready);
+        QObject *shell = view.rootObject();
+        shell->setProperty("duration", 160);
+        QQuickItem *keyboard = qvariant_cast<QQuickItem *>(shell->property("keyboard"));
+        QVERIFY(keyboard);
+        QVERIFY(keyboard->height() > 100);
+
+        Tastra::PanelVisibility panel(50);
+        Tastra::PanelReveal reveal(&view, &panel);
+        QVERIFY(!view.isVisible());
+        QCOMPARE(view.mask().boundingRect().height(), 1);              // nothing of it yet
+
+        panel.setActive(true);
+        QTRY_VERIFY(view.isVisible());
+        QList<int> heights;
+        QTRY_VERIFY_WITH_TIMEOUT((heights << view.mask().boundingRect().height(),
+                                  shell->property("reveal").toDouble() >= 1.0), 2000);
+        const int full = int(keyboard->height());
+        QCOMPARE(view.mask().boundingRect(), QRect(0, 0, view.width(), full));
+        QCOMPARE(keyboard->y(), 0.0);
+        // In between, KWin saw it grow (more than two sizes on the way).
+        std::sort(heights.begin(), heights.end());
+        heights.erase(std::unique(heights.begin(), heights.end()), heights.end());
+        QVERIFY2(heights.size() > 2, qPrintable(QString::number(heights.size())));
+
+        // Hidden: down first, then the window goes.
+        panel.setActive(false);
+        QTest::qWait(80);                                                // past the grace time
+        QVERIFY(view.isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isVisible(), 2000);
+        QCOMPARE(shell->property("reveal").toDouble(), 0.0);
+        QCOMPARE(keyboard->y(), double(view.height() - 1));
+
+        // Back while still going down: it turns round and stays.
+        panel.setActive(true);
+        QTRY_VERIFY_WITH_TIMEOUT(shell->property("reveal").toDouble() >= 1.0, 2000);
+        panel.setActive(false);
+        QTRY_VERIFY_WITH_TIMEOUT(shell->property("reveal").toDouble() < 0.9, 2000);
+        panel.setActive(true);
+        QTRY_VERIFY_WITH_TIMEOUT(shell->property("reveal").toDouble() >= 1.0, 2000);
+        QTest::qWait(250);
+        QVERIFY(view.isVisible());
+
+        // Plasma's animations off: at once.
+        shell->setProperty("duration", 0);
+        panel.setActive(false);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isVisible(), 1000);
+        panel.setActive(true);
+        QTRY_VERIFY(view.isVisible());
+        QCOMPARE(shell->property("reveal").toDouble(), 1.0);
+
+        // Turned off in the settings: at once too, whatever Plasma says.
+        shell->setProperty("duration", 160);
+        bridge.setPanelSlide(false);
+        panel.setActive(false);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.isVisible(), 1000);
+        panel.setActive(true);
+        QTRY_VERIFY(view.isVisible());
+        QCOMPARE(shell->property("reveal").toDouble(), 1.0);
+        bridge.setPanelSlide(true);
+    }
+
+    void plasmaAnimationSpeedScalesTheSlide()
+    {
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+        QDir().mkpath(dir);
+        const QString file = dir + QStringLiteral("/kdeglobals");
+        QFile::remove(file);
+        QCOMPARE(Tastra::PanelReveal::plasmaDuration(200), 200);         // no file: normal speed
+        {
+            QSettings kde(file, QSettings::IniFormat);
+            kde.setValue(QStringLiteral("KDE/AnimationDurationFactor"), 0.5);
+        }
+        QCOMPARE(Tastra::PanelReveal::plasmaDuration(200), 100);
+        {
+            QSettings kde(file, QSettings::IniFormat);
+            kde.setValue(QStringLiteral("KDE/AnimationDurationFactor"), 0);
+        }
+        QCOMPARE(Tastra::PanelReveal::plasmaDuration(200), 0);           // "Instant"
+        QFile::remove(file);
     }
 
     void topRowKeyPreviewStaysInsideThePanel()
