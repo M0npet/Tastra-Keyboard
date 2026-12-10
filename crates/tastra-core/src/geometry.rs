@@ -2,7 +2,7 @@
 
 //! Where the keys are. Logical pixels, origin at the panel's top left.
 
-use crate::layout::{Action, Layout};
+use crate::model::{Key, Layout};
 
 /// Sizes of the Qt version (`keyboardlayoutmetrics.cpp`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,10 +11,14 @@ pub struct Metrics {
     pub max_content_width: f32,
     pub key_height: f32,
     pub key_gap: f32,
+    /// The strip above the keys (suggestions; room for long-press choices).
+    pub strip_height: f32,
     pub top_padding: f32,
     pub bottom_padding: f32,
     pub key_radius: f32,
     pub font_size: f32,
+    /// Height of the row of long-press choices.
+    pub popup_height: f32,
 }
 
 impl Metrics {
@@ -23,20 +27,24 @@ impl Metrics {
         max_content_width: 980.0,
         key_height: 70.0,
         key_gap: 7.0,
+        strip_height: 54.0,
         top_padding: 12.0,
         bottom_padding: 14.0,
         key_radius: 15.0,
         font_size: 27.0,
+        popup_height: 58.0,
     };
     pub const LANDSCAPE: Metrics = Metrics {
         content_width_ratio: 0.84,
         max_content_width: 1380.0,
         key_height: 58.0,
         key_gap: 7.0,
+        strip_height: 48.0,
         top_padding: 10.0,
         bottom_padding: 12.0,
         key_radius: 14.0,
         font_size: 24.0,
+        popup_height: 54.0,
     };
 
     pub fn for_screen(width: u32, height: u32) -> Metrics {
@@ -58,16 +66,16 @@ pub struct Rect {
 
 impl Rect {
     /// Distance from a point to this rectangle; 0 inside.
-    fn distance(&self, x: f32, y: f32) -> f32 {
+    pub fn distance(&self, x: f32, y: f32) -> f32 {
         let dx = (self.x - x).max(x - (self.x + self.w)).max(0.0);
         let dy = (self.y - y).max(y - (self.y + self.h)).max(0.0);
         dx.hypot(dy)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlacedKey {
-    pub action: Action,
+    pub key: Key,
     pub rect: Rect,
 }
 
@@ -84,7 +92,8 @@ impl Placement {
     pub fn new(layout: &Layout, width: u32, metrics: Metrics) -> Self {
         let m = metrics;
         let rows = layout.rows.len() as f32;
-        let height = m.top_padding + rows * m.key_height + (rows - 1.0).max(0.0) * m.key_gap + m.bottom_padding;
+        let top = m.strip_height + m.top_padding;
+        let height = top + rows * m.key_height + (rows - 1.0).max(0.0) * m.key_gap + m.bottom_padding;
         let content = (width as f32 * m.content_width_ratio).min(m.max_content_width);
         let left = (width as f32 - content) / 2.0;
         // One letter key plus its gap; rows narrower than the widest are centred.
@@ -94,10 +103,10 @@ impl Placement {
         for (index, row) in layout.rows.iter().enumerate() {
             let row_units: f32 = row.iter().map(|k| k.weight).sum();
             let mut x = left + (content + m.key_gap - row_units * unit) / 2.0;
-            let y = m.top_padding + index as f32 * (m.key_height + m.key_gap);
+            let y = top + index as f32 * (m.key_height + m.key_gap);
             for key in row {
                 let w = key.weight * unit - m.key_gap;
-                keys.push(PlacedKey { action: key.action, rect: Rect { x, y, w, h: m.key_height } });
+                keys.push(PlacedKey { key: key.clone(), rect: Rect { x, y, w, h: m.key_height } });
                 x += key.weight * unit;
             }
         }
@@ -107,7 +116,7 @@ impl Placement {
     /// The key a touch at this point means: the nearest one, so the gaps
     /// between keys and the panel's edges are not dead.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        let reach = self.metrics.key_height;
+        let reach = self.metrics.key_height / 2.0;
         self.keys
             .iter()
             .map(|key| key.rect.distance(x, y))
@@ -123,16 +132,16 @@ mod tests {
     use super::*;
 
     fn placement() -> Placement {
-        Placement::new(&Layout::english(), 1707, Metrics::LANDSCAPE)
+        Placement::new(&crate::model::Model::default().layout(), 1707, Metrics::LANDSCAPE)
     }
 
     #[test]
     fn keys_fill_the_content_width_without_overlap() {
         let p = placement();
-        assert_eq!(p.height, 10 + 4 * 58 + 3 * 7 + 12);
+        assert_eq!(p.height, 48 + 10 + 4 * 58 + 3 * 7 + 12);
         let left = (1707.0 - 1380.0) / 2.0;
         for row in 0..4 {
-            let y = 10.0 + row as f32 * 65.0;
+            let y = 58.0 + row as f32 * 65.0;
             let keys: Vec<_> = p.keys.iter().filter(|k| k.rect.y == y).collect();
             for pair in keys.windows(2) {
                 let gap = pair[1].rect.x - (pair[0].rect.x + pair[0].rect.w);
@@ -155,9 +164,11 @@ mod tests {
         assert_eq!(p.hit(q.x + q.w / 2.0, q.y + q.h / 2.0), Some(0));
         // In the gap right of "q", nearer to "w".
         assert_eq!(p.hit(q.x + q.w + 5.0, q.y + 10.0), Some(1));
-        // Above the top row and left of the content still means "q".
-        assert_eq!(p.hit(q.x - 20.0, 0.0), Some(0));
+        // Just above the top row and left of the content still means "q".
+        assert_eq!(p.hit(q.x - 20.0, q.y - 20.0), Some(0));
+        // The strip above the keys is not a key.
+        assert_eq!(p.hit(q.x + 5.0, 2.0), None);
         // Far to the side of the keys: nothing.
-        assert_eq!(p.hit(0.0, 100.0), None);
+        assert_eq!(p.hit(0.0, q.y + 100.0), None);
     }
 }

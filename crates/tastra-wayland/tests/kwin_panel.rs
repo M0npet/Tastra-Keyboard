@@ -11,8 +11,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
+use tastra_core::board::Board;
 use tastra_core::geometry::{Metrics, Placement};
-use tastra_core::layout::{Action, Layout};
+use tastra_core::model::Action;
 use wayland_protocols::wp::fractional_scale::v1::server::{
     wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
     wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -434,7 +435,10 @@ impl Harness {
         });
 
         let (width, height, scale) = if fractional { (1707, 1067, 1.5) } else { (1280, 800, 1.0) };
-        let keys = Placement::new(&Layout::english(), width, Metrics::for_screen(width, height));
+        // Where the keys are: the same board the keyboard lays out.
+        let mut board = Board::default();
+        board.resize(width, Metrics::for_screen(width, height));
+        let keys = board.placement().unwrap().clone();
         let server = Server { fractional, ..Server::default() };
         Harness { display, server, keys, scale, serial: 0, client: Some(client) }
     }
@@ -481,7 +485,7 @@ impl Harness {
     }
 
     fn centre(&self, action: Action) -> (f64, f64) {
-        let rect = self.keys.keys.iter().find(|key| key.action == action).unwrap().rect;
+        let rect = self.keys.keys.iter().find(|placed| placed.key.action == action).unwrap().rect;
         ((rect.x + rect.w / 2.0) as f64, (rect.y + rect.h / 2.0) as f64)
     }
 
@@ -519,7 +523,7 @@ impl Harness {
     /// The colour in the on-screen buffer, a little inside a key's left edge
     /// (away from the letter).
     fn key_colour(&self, action: Action) -> [u8; 4] {
-        let rect = self.keys.keys.iter().find(|key| key.action == action).unwrap().rect;
+        let rect = self.keys.keys.iter().find(|placed| placed.key.action == action).unwrap().rect;
         let (x, y) = ((rect.x + 6.0) * self.scale, (rect.y + rect.h / 2.0) * self.scale);
         self.server.buffer.as_ref().unwrap().1.pixel(x as u32, y as u32)
     }
@@ -547,6 +551,10 @@ impl Drop for Harness {
     }
 }
 
+fn ch(c: char) -> Action {
+    Action::Text(c.to_string())
+}
+
 const KEY: [u8; 4] = [0x43, 0x40, 0x3c, 0xff];
 const PRESSED: [u8; 4] = [0x6a, 0x65, 0x60, 0xff];
 const BACKGROUND: [u8; 4] = [0x24, 0x21, 0x20, 0xff];
@@ -560,7 +568,7 @@ fn scenario(fractional: bool) {
     let first = h.activate(7);
     h.until_up();
     let (width, height) = (h.keys.width as i32, h.keys.height as i32);
-    assert_eq!(height, 275);
+    assert_eq!(height, 323);
     let inputs = h.server.inputs.clone();
     assert_eq!(inputs[0], (0, height - 1, width, 1), "the slide starts one row high");
     for pair in inputs.windows(2) {
@@ -575,35 +583,35 @@ fn scenario(fractional: bool) {
 
     let buffer = h.server.buffer.as_ref().unwrap().1.clone();
     if fractional {
-        assert_eq!((buffer.width, buffer.height), (2561, 413), "drawn at 1.5");
+        assert_eq!((buffer.width, buffer.height), (2561, 485), "drawn at 1.5");
         assert_eq!(h.server.viewport, Some((width, height)));
         assert_eq!(h.server.buffer_scale, 1);
     } else {
-        assert_eq!((buffer.width, buffer.height), (1280, 275));
+        assert_eq!((buffer.width, buffer.height), (1280, 323));
     }
     assert_eq!(buffer.pixel(0, 0), BACKGROUND);
     assert_eq!(buffer.pixel(buffer.width - 1, buffer.height - 1), BACKGROUND);
-    assert_eq!(h.key_colour(Action::Char('q')), KEY);
+    assert_eq!(h.key_colour(ch('q')), KEY);
     h.dump("up");
 
     // Letters, with the serial of the field's last state.
-    h.tap(Action::Char('q'));
+    h.tap(ch('q'));
     h.until_sent(1);
     h.tap(Action::Shift);
-    h.tap(Action::Char('a'));
-    h.tap(Action::Char('b'));
+    h.tap(ch('a'));
+    h.tap(ch('b'));
     h.until_sent(3);
     // Two thumbs: the second lands before the first lifts.
-    h.down(1, Action::Char('h'));
-    h.down(2, Action::Char('i'));
+    h.down(1, ch('h'));
+    h.down(2, ch('i'));
     h.up(1);
     h.up(2);
     h.until_sent(5);
     // Landing on one key and sliding to its neighbour types the neighbour.
-    h.down(0, Action::Char('z'));
-    h.slide(0, Action::Char('x'));
+    h.down(0, ch('z'));
+    h.slide(0, ch('x'));
     h.up(0);
-    h.tap(Action::Char(' '));
+    h.tap(Action::Space);
     h.tap(Action::Backspace);
     h.tap(Action::Enter);
     h.until_sent(11);
@@ -626,14 +634,14 @@ fn scenario(fractional: bool) {
     );
 
     // A held key lights up and goes dark again; only then is it typed.
-    h.down(0, Action::Char('q'));
-    let pressed = |h: &Harness| h.key_colour(Action::Char('q'));
+    h.down(0, ch('q'));
+    let pressed = |h: &Harness| h.key_colour(ch('q'));
     let start = Instant::now();
     while pressed(&h) != PRESSED {
         assert!(start.elapsed() < Duration::from_secs(5), "the held key never lit up");
         h.wait(Duration::from_millis(2));
     }
-    assert_eq!(h.key_colour(Action::Char('w')), KEY);
+    assert_eq!(h.key_colour(ch('w')), KEY);
     h.dump("pressed");
     assert_eq!(h.server.sent.len(), 11);
     h.up(0);
@@ -642,6 +650,24 @@ fn scenario(fractional: bool) {
         assert!(start.elapsed() < Duration::from_secs(5), "the key stayed lit");
         h.wait(Duration::from_millis(2));
     }
+
+    // Holding a letter opens its choices; lifting takes the first one.
+    h.down(0, ch('e'));
+    h.wait(Duration::from_millis(450));
+    assert_eq!(h.server.sent.len(), 12);
+    h.dump("choices");
+    h.up(0);
+    h.until_sent(13);
+    assert_eq!(h.server.sent[12], text("3"));
+
+    // Backspace deletes on touch and goes on deleting while held.
+    h.down(0, Action::Backspace);
+    h.wait(Duration::from_millis(600));
+    h.up(0);
+    h.wait(Duration::from_millis(100));
+    let deleted = h.server.sent[13..].iter().filter(|sent| **sent == Sent::Keysym(7, 0xff08, 1)).count();
+    assert!((4..=7).contains(&deleted), "once, then every 75 ms after 300 ms: {deleted}");
+    assert_eq!(h.server.sent.len(), 13 + 2 * deleted);
 
     // The field loses the focus: after the grace time the panel slides out
     // and its surface goes.
@@ -658,14 +684,21 @@ fn scenario(fractional: bool) {
     h.until_up();
     let commits = h.server.inputs.len();
     second.deactivate_from(&h);
-    let _third = h.activate(9);
+    let third = h.activate(9);
     h.wait(Duration::from_millis(500));
     assert_eq!(h.server.surfaces_destroyed, 1, "no hide within the grace time");
     assert_eq!(h.server.panels, 2);
     assert_eq!(h.server.inputs.len(), commits, "nothing redrawn either");
-    h.tap(Action::Char('k'));
-    h.until_sent(13);
-    assert_eq!(h.server.sent[12], Sent::Text(9, "k".into()));
+
+    // The field tells its text: a sentence starts, so Shift comes on by itself.
+    let sent = h.server.sent.len();
+    third.surrounding_text("Hi. ".into(), 4, 4);
+    h.until("the capitals on screen", |s| s.inputs.len() > commits);
+    h.dump("capitals");
+    h.tap(ch('k'));
+    h.tap(ch('k'));
+    h.until_sent(sent + 2);
+    assert_eq!(h.server.sent[sent..], [Sent::Text(9, "K".into()), Sent::Text(9, "k".into())]);
 }
 
 trait DeactivateFrom {

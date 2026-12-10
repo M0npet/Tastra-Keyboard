@@ -3,8 +3,9 @@
 //! Keyboard logic shared by every backend. Nothing here knows about Wayland
 //! or pixels: sizes are logical pixels, time is milliseconds.
 
+pub mod board;
+pub mod capsmode;
 pub mod geometry;
-pub mod keyboard;
-pub mod layout;
+pub mod model;
 pub mod reveal;
 pub mod visibility;

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Draws the keyboard to a PNG and times it:
-//! `cargo run --release -p tastra-render --example preview -- out.png [width] [scale]`
+//! `cargo run --release -p tastra-render --example preview -- out.png [width] [scale] [state]`
+//! where state is `en`, `ru`, `symbols` or `popup`.
 
 use std::time::Instant;
 
-use tastra_core::geometry::{Metrics, Placement};
-use tastra_core::keyboard::Keyboard;
-use tastra_core::layout::Layout;
+use tastra_core::board::Board;
+use tastra_core::geometry::Metrics;
+use tastra_core::model::Action;
 use tastra_render::{Canvas, Font, Renderer};
 
 fn main() {
@@ -15,20 +16,53 @@ fn main() {
     let out = args.next().unwrap_or_else(|| "tastra-preview.png".into());
     let width: u32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(1707);
     let scale: f32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(1.5);
+    let state = args.next().unwrap_or_default();
 
-    let placement = Placement::new(&Layout::english(), width, Metrics::for_screen(width, width * 5 / 8));
+    let mut board = Board::default();
+    board.resize(width, Metrics::for_screen(width, width * 5 / 8));
+    let centre = |board: &Board, action: Action| {
+        let rect = board.placement().unwrap().keys.iter().find(|placed| placed.key.action == action).unwrap().rect;
+        (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    };
+    let tap = |board: &mut Board, action: Action| {
+        let (x, y) = centre(board, action);
+        board.down(0, x, y, 0);
+        board.up(0);
+    };
+    match state.as_str() {
+        "ru" => {
+            for _ in 0..3 {
+                tap(&mut board, Action::Language);
+            }
+            tap(&mut board, Action::Shift);
+            tap(&mut board, Action::Shift);
+        }
+        "symbols" => tap(&mut board, Action::Symbols),
+        "popup" => {
+            let (x, y) = centre(&board, Action::Text("o".into()));
+            board.down(0, x, y, 0);
+            board.tick(1000);
+            let popup = board.popup().unwrap().clone();
+            board.moved(0, popup.rect.x + popup.cell * 3.5, y, 1100);
+        }
+        _ => {}
+    }
+
     let renderer = Renderer::new(Font::system());
+    let placement = board.placement().unwrap();
     let px = |logical: u32| (logical as f32 * scale).round() as u32;
     let mut canvas = Canvas::new(px(placement.width), px(placement.height));
-    let keyboard = Keyboard { shift: true };
 
     let start = Instant::now();
-    renderer.draw(&mut canvas, &placement, &keyboard, Some(3), scale);
+    renderer.draw(&mut canvas, &board, scale);
+    let first = start.elapsed();
+    let start = Instant::now();
+    renderer.draw(&mut canvas, &board, scale);
     let whole = start.elapsed();
     let start = Instant::now();
-    renderer.draw_key(&mut canvas, &placement, 3, &keyboard, false, scale);
+    renderer.draw_key(&mut canvas, &board, 3, scale);
     let one = start.elapsed();
-    println!("{}x{} px: whole keyboard {whole:?}, one key {one:?}", canvas.width, canvas.height);
+    println!("{}x{} px: first drawing {first:?}, whole keyboard {whole:?}, one key {one:?}", canvas.width, canvas.height);
 
     // PNG wants R, G, B, A.
     for pixel in canvas.data.as_chunks_mut::<4>().0 {

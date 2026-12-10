@@ -16,9 +16,8 @@ use std::error::Error;
 use std::os::fd::AsRawFd;
 use std::time::Instant;
 
-use tastra_core::geometry::{Metrics, Placement};
-use tastra_core::keyboard::{Keyboard, Output};
-use tastra_core::layout::Layout;
+use tastra_core::board::{Board, Dirty, Output};
+use tastra_core::geometry::Metrics;
 use tastra_core::reveal::{plasma_duration_ms, Reveal};
 use tastra_core::visibility::Visibility;
 use tastra_render::{Canvas, Font, PixelRect, Renderer};
@@ -97,17 +96,8 @@ fn not_ready_is_fine(result: Result<(), WaylandError>) -> Result<(), WaylandErro
     }
 }
 
-/// Who is holding a key down.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Touch(i32),
-    Pointer,
-}
-
-struct Held {
-    source: Source,
-    key: usize,
-}
+/// The mouse among the fingers (touch ids are not negative).
+const MOUSE: i32 = -1;
 
 /// The panel while it is on screen.
 struct Panel {
@@ -159,18 +149,15 @@ struct App {
     /// From `commit_state`; goes back with everything sent.
     serial: u32,
 
-    layout: Layout,
-    keyboard: Keyboard,
+    board: Board,
     renderer: Renderer,
     visibility: Visibility,
     reveal: Reveal,
-    held: Option<Held>,
 
     /// The scale the compositor asked for, in 120ths; 0: not told yet.
     preferred_scale: u32,
     /// The scale the picture is drawn at, in 120ths.
     scale: u32,
-    placement: Option<Placement>,
     canvas: Option<Canvas>,
     pool: Option<Pool>,
     pools_made: u32,
@@ -207,15 +194,12 @@ impl App {
             pointer_at: (0.0, 0.0),
             context: None,
             serial: 0,
-            layout: Layout::english(),
-            keyboard: Keyboard::default(),
+            board: Board::default(),
             renderer: Renderer::new(font),
             visibility: Visibility::default(),
             reveal: Reveal::new(plasma_duration_ms(&kdeglobals)),
-            held: None,
             preferred_scale: 0,
             scale: 120,
-            placement: None,
             canvas: None,
             pool: None,
             pools_made: 0,
@@ -273,31 +257,51 @@ impl App {
         }
     }
 
-    /// Places the keys for the screen and draws the canvas anew.
+    /// Places the keys for the screen; a new size or scale means a new picture.
     fn lay_out(&mut self) {
         self.needs_layout = false;
         let (width, height) = self.screen_size();
         let scale = self.wanted_scale();
-        let placement = Placement::new(&self.layout, width, Metrics::for_screen(width, height));
-        if self.placement.as_ref() == Some(&placement) && self.scale == scale && self.canvas.is_some() {
-            return;
-        }
-        self.scale = scale;
-        let pixels = |logical: u32| (logical as u64 * scale as u64 + 60) / 120;
-        let (w, h) = (pixels(placement.width) as u32, pixels(placement.height) as u32);
-        self.placement = Some(placement);
-        self.held = None;
-        if self.canvas.as_ref().is_none_or(|c| (c.width, c.height) != (w, h)) {
+        self.board.resize(width, Metrics::for_screen(width, height));
+        let Some(placement) = self.board.placement() else { return };
+        let pixels = |logical: u32| ((logical as u64 * scale as u64 + 60) / 120) as u32;
+        let (w, h) = (pixels(placement.width), pixels(placement.height));
+        let same_size = self.canvas.as_ref().is_some_and(|c| (c.width, c.height) == (w, h));
+        if !same_size {
             self.canvas = Some(Canvas::new(w, h));
             self.pool = None;
         }
-        self.draw_all();
+        if !same_size || self.scale != scale {
+            self.scale = scale;
+            self.board.take_dirty();
+            self.draw_all();
+        }
+        self.sync();
+    }
+
+    /// Sends what the board typed and draws what it changed.
+    fn sync(&mut self) {
+        for output in self.board.take_outputs() {
+            let Some(context) = &self.context else { continue };
+            match output {
+                Output::Text(text) => context.commit_string(self.serial, text),
+                Output::Keysym(sym) => {
+                    let time = self.now() as u32;
+                    context.keysym(self.serial, time, sym, 1, 0);
+                    context.keysym(self.serial, time, sym, 0, 0);
+                }
+            }
+        }
+        match self.board.take_dirty() {
+            Dirty::Nothing => {}
+            Dirty::Keys(keys) => keys.into_iter().for_each(|key| self.draw_key(key)),
+            Dirty::All => self.draw_all(),
+        }
     }
 
     fn draw_all(&mut self) {
-        let (Some(canvas), Some(placement)) = (&mut self.canvas, &self.placement) else { return };
-        let pressed = self.held.as_ref().map(|held| held.key);
-        self.renderer.draw(canvas, placement, &self.keyboard, pressed, self.scale as f32 / 120.0);
+        let Some(canvas) = &mut self.canvas else { return };
+        self.renderer.draw(canvas, &self.board, self.scale as f32 / 120.0);
         if let Some(pool) = &mut self.pool {
             pool.invalidate();
         }
@@ -307,9 +311,9 @@ impl App {
         self.needs_frame = true;
     }
 
-    fn draw_key(&mut self, key: usize, pressed: bool) {
-        let (Some(canvas), Some(placement)) = (&mut self.canvas, &self.placement) else { return };
-        let Some(rect) = self.renderer.draw_key(canvas, placement, key, &self.keyboard, pressed, self.scale as f32 / 120.0) else { return };
+    fn draw_key(&mut self, key: usize) {
+        let Some(canvas) = &mut self.canvas else { return };
+        let Some(rect) = self.renderer.draw_key(canvas, &self.board, key, self.scale as f32 / 120.0) else { return };
         if let Some(pool) = &mut self.pool {
             pool.mark_stale(rect);
         }
@@ -337,11 +341,14 @@ impl App {
         if self.needs_layout {
             self.lay_out();
         }
+        // Held keys: Backspace repeats, long-press choices open.
+        self.board.tick(now);
+        self.sync();
 
         let waiting = self.panel.as_ref().and_then(|panel| panel.frame.as_ref()).is_some_and(|(_, since)| now < since + FRAME_WATCHDOG_MS);
         if (self.reveal.animating() || self.needs_frame) && !waiting {
             self.reveal.tick(now);
-            if let Some(placement) = &self.placement {
+            if let Some(placement) = self.board.placement() {
                 self.reveal.settle(placement.height);
             }
             if !wanted && self.reveal.value() == 0.0 {
@@ -359,6 +366,9 @@ impl App {
         let now = self.now();
         let mut wake: Option<u64> = self.visibility.deadline_ms();
         if let Some(panel) = &self.panel {
+            if let Some(at) = self.board.deadline() {
+                wake = Some(wake.map_or(at, |old| old.min(at)));
+            }
             if self.reveal.animating() {
                 // No callback out and still sliding: no buffer was free. Its
                 // release wakes us; the watchdog is only the safety net.
@@ -404,7 +414,8 @@ impl App {
                 slot.busy = false;
             }
         }
-        self.pointer_cancelled();
+        self.board.cancel();
+        self.sync();
         self.needs_frame = false;
         // The picture and the buffers stay: the next slide in starts at once.
     }
@@ -412,7 +423,7 @@ impl App {
     /// Sends a frame: the top rows of the canvas, as far as the slide has come.
     fn present(&mut self, now: u64) {
         let (Some(panel), Some(canvas), Some(placement), Some(compositor), Some(shm)) =
-            (&mut self.panel, &self.canvas, &self.placement, &self.compositor, &self.shm)
+            (&mut self.panel, &self.canvas, self.board.placement(), &self.compositor, &self.shm)
         else {
             return;
         };
@@ -490,71 +501,33 @@ impl App {
         self.needs_frame = false;
     }
 
-    /// The key at a point of the surface, while the panel may still be sliding.
-    fn key_at(&self, x: f64, y: f64) -> Option<usize> {
-        let placement = self.placement.as_ref()?;
-        let hidden = placement.height - self.reveal.shown_height(placement.height);
-        placement.hit(x as f32, y as f32 - hidden as f32)
+    /// A point of the surface as the board sees it: while the panel is
+    /// still sliding, its picture starts lower.
+    fn on_board(&self, x: f64, y: f64) -> (f32, f32) {
+        let hidden = self.board.placement().map_or(0, |p| p.height - self.reveal.shown_height(p.height));
+        (x as f32, y as f32 - hidden as f32)
     }
 
-    fn pointer_down(&mut self, source: Source, x: f64, y: f64) {
-        // A second finger before the first has left: the first key is typed
-        // now, as when typing fast with two thumbs.
-        if let Some(held) = self.held.take() {
-            self.type_key(held.key);
-        }
-        if let Some(key) = self.key_at(x, y) {
-            self.held = Some(Held { source, key });
-            self.draw_key(key, true);
-        }
+    fn pointer_down(&mut self, pointer: i32, x: f64, y: f64) {
+        let (x, y) = self.on_board(x, y);
+        self.board.down(pointer, x, y, self.now());
+        self.sync();
     }
 
-    fn pointer_moved(&mut self, source: Source, x: f64, y: f64) {
-        let Some(held) = self.held.as_ref().filter(|held| held.source == source) else { return };
-        let (old, new) = (held.key, self.key_at(x, y));
-        if new == Some(old) {
-            return;
-        }
-        self.draw_key(old, false);
-        self.held = new.map(|key| Held { source, key });
-        if let Some(key) = new {
-            self.draw_key(key, true);
-        }
+    fn pointer_moved(&mut self, pointer: i32, x: f64, y: f64) {
+        let (x, y) = self.on_board(x, y);
+        self.board.moved(pointer, x, y, self.now());
+        self.sync();
     }
 
-    fn pointer_up(&mut self, source: Source) {
-        if self.held.as_ref().is_some_and(|held| held.source == source) {
-            if let Some(held) = self.held.take() {
-                self.type_key(held.key);
-            }
-        }
+    fn pointer_up(&mut self, pointer: i32) {
+        self.board.up(pointer);
+        self.sync();
     }
 
     fn pointer_cancelled(&mut self) {
-        if let Some(held) = self.held.take() {
-            self.draw_key(held.key, false);
-        }
-    }
-
-    /// A key was pressed and let go.
-    fn type_key(&mut self, key: usize) {
-        let Some(action) = self.placement.as_ref().and_then(|p| p.keys.get(key)).map(|k| k.action) else { return };
-        let shift = self.keyboard.shift;
-        let output = self.keyboard.press(action);
-        if self.keyboard.shift != shift {
-            self.draw_all(); // every letter changes case
-        } else {
-            self.draw_key(key, false);
-        }
-        let (Some(output), Some(context)) = (output, &self.context) else { return };
-        match output {
-            Output::Text(c) => context.commit_string(self.serial, c.to_string()),
-            Output::Keysym(sym) => {
-                let time = self.now() as u32;
-                context.keysym(self.serial, time, sym, 1, 0);
-                context.keysym(self.serial, time, sym, 0, 0);
-            }
-        }
+        self.board.cancel();
+        self.sync();
     }
 }
 
@@ -639,9 +612,9 @@ impl Dispatch<WlSeat, ()> for App {
 impl Dispatch<WlTouch, ()> for App {
     fn event(app: &mut Self, _: &WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            wl_touch::Event::Down { id, x, y, .. } => app.pointer_down(Source::Touch(id), x, y),
-            wl_touch::Event::Motion { id, x, y, .. } => app.pointer_moved(Source::Touch(id), x, y),
-            wl_touch::Event::Up { id, .. } => app.pointer_up(Source::Touch(id)),
+            wl_touch::Event::Down { id, x, y, .. } => app.pointer_down(id, x, y),
+            wl_touch::Event::Motion { id, x, y, .. } => app.pointer_moved(id, x, y),
+            wl_touch::Event::Up { id, .. } => app.pointer_up(id),
             wl_touch::Event::Cancel => app.pointer_cancelled(),
             _ => {}
         }
@@ -654,16 +627,14 @@ impl Dispatch<WlPointer, ()> for App {
             wl_pointer::Event::Enter { surface_x, surface_y, .. } => app.pointer_at = (surface_x, surface_y),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 app.pointer_at = (surface_x, surface_y);
-                app.pointer_moved(Source::Pointer, surface_x, surface_y);
+                app.pointer_moved(MOUSE, surface_x, surface_y);
             }
             wl_pointer::Event::Button { button: BTN_LEFT, state: WEnum::Value(state), .. } => match state {
-                wl_pointer::ButtonState::Pressed => app.pointer_down(Source::Pointer, app.pointer_at.0, app.pointer_at.1),
-                wl_pointer::ButtonState::Released => app.pointer_up(Source::Pointer),
+                wl_pointer::ButtonState::Pressed => app.pointer_down(MOUSE, app.pointer_at.0, app.pointer_at.1),
+                wl_pointer::ButtonState::Released => app.pointer_up(MOUSE),
                 _ => {}
             },
-            wl_pointer::Event::Leave { .. } if app.held.as_ref().is_some_and(|held| held.source == Source::Pointer) => {
-                app.pointer_cancelled();
-            }
+            wl_pointer::Event::Leave { .. } => app.pointer_cancelled(),
             _ => {}
         }
     }
@@ -679,6 +650,7 @@ impl Dispatch<ZwpInputMethodV1, ()> for App {
                     old.destroy();
                 }
                 app.serial = 0;
+                app.board.new_field();
                 app.visibility.set_active(true, now);
             }
             // An older context was destroyed when its successor came.
@@ -705,11 +677,16 @@ impl Dispatch<ZwpInputMethodContextV1, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwp_input_method_context_v1::Event::CommitState { serial } = event {
-            if app.context.as_ref() == Some(context) {
-                app.serial = serial;
-            }
+        if app.context.as_ref() != Some(context) {
+            return;
         }
+        match event {
+            zwp_input_method_context_v1::Event::CommitState { serial } => app.serial = serial,
+            zwp_input_method_context_v1::Event::SurroundingText { text, cursor, .. } => app.board.set_surrounding(&text, cursor as usize),
+            zwp_input_method_context_v1::Event::ContentType { hint, purpose } => app.board.set_content_type(hint, purpose),
+            _ => {}
+        }
+        app.sync();
     }
 }
 

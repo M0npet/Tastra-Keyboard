@@ -7,9 +7,9 @@ mod font;
 
 pub use font::Font;
 
-use tastra_core::geometry::{PlacedKey, Placement};
-use tastra_core::keyboard::Keyboard;
-use tastra_core::layout::Action;
+use tastra_core::board::Board;
+use tastra_core::geometry::PlacedKey;
+use tastra_core::model::{Action, Shift};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Rect, Stroke, Transform};
 
 /// The keyboard picture in device pixels: `wl_shm` ARGB8888 (bytes B, G, R,
@@ -57,6 +57,7 @@ struct Theme {
     accent: Rgb,
     accent_pressed: Rgb,
     text: Rgb,
+    secondary_text: Rgb,
 }
 
 const DARK: Theme = Theme {
@@ -67,6 +68,7 @@ const DARK: Theme = Theme {
     accent: Rgb(0x8a, 0xb4, 0xf8),
     accent_pressed: Rgb(0x9f, 0xc3, 0xff),
     text: Rgb(0xf1, 0xf3, 0xf4),
+    secondary_text: Rgb(0x9a, 0xa0, 0xa6),
 };
 
 fn paint(color: Rgb) -> Paint<'static> {
@@ -89,26 +91,22 @@ impl Renderer {
     }
 
     /// Draws the whole keyboard. `scale` is device pixels per logical pixel.
-    pub fn draw(&self, canvas: &mut Canvas, placement: &Placement, keyboard: &Keyboard, pressed: Option<usize>, scale: f32) {
-        let Some(mut pixmap) = PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height) else { return };
+    pub fn draw(&self, canvas: &mut Canvas, board: &Board, scale: f32) {
+        let (Some(mut pixmap), Some(placement)) = (PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height), board.placement())
+        else {
+            return;
+        };
         let Rgb(r, g, b) = self.theme.background;
         pixmap.fill(tiny_skia::Color::from_rgba8(b, g, r, 255));
         for (index, key) in placement.keys.iter().enumerate() {
-            self.key(&mut pixmap, placement, key, keyboard, pressed == Some(index), scale);
+            self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         }
+        self.popup(&mut pixmap, board, scale);
     }
 
     /// Redraws one key. Returns the pixels that changed.
-    pub fn draw_key(
-        &self,
-        canvas: &mut Canvas,
-        placement: &Placement,
-        index: usize,
-        keyboard: &Keyboard,
-        pressed: bool,
-        scale: f32,
-    ) -> Option<PixelRect> {
-        let key = placement.keys.get(index)?;
+    pub fn draw_key(&self, canvas: &mut Canvas, board: &Board, index: usize, scale: f32) -> Option<PixelRect> {
+        let key = board.placement()?.keys.get(index)?;
         let mut pixmap = PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height)?;
         let r = key.rect;
         let x = ((r.x * scale).floor().max(0.0) as u32).min(canvas.width);
@@ -119,39 +117,53 @@ impl Renderer {
         // The corners outside the rounded key.
         let behind = Rect::from_xywh(x as f32, y as f32, area.w as f32, area.h as f32)?;
         pixmap.fill_rect(behind, &paint(self.theme.background), Transform::identity(), None);
-        self.key(&mut pixmap, placement, key, keyboard, pressed, scale);
+        self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         Some(area)
     }
 
-    fn key(&self, pixmap: &mut PixmapMut, placement: &Placement, key: &PlacedKey, keyboard: &Keyboard, pressed: bool, scale: f32) {
-        let theme = &self.theme;
-        let metrics = &placement.metrics;
-        let (fill, ink) = match (key.action, pressed) {
+    fn text(&self, pixmap: &mut PixmapMut, text: &str, size: f32, centre: (f32, f32), ink: Rgb, to_pixels: Transform) {
+        if let Some(outline) = self.font.as_ref().and_then(|font| font.text(text, size, centre.0, centre.1)) {
+            pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, to_pixels, None);
+        }
+    }
+
+    fn key(&self, pixmap: &mut PixmapMut, board: &Board, placed: &PlacedKey, pressed: bool, scale: f32) {
+        let Some(placement) = board.placement() else { return };
+        let (theme, metrics) = (&self.theme, &placement.metrics);
+        let action = &placed.key.action;
+        let (fill, ink) = match (action, pressed) {
             (Action::Enter, false) => (theme.accent, theme.background),
             (Action::Enter, true) => (theme.accent_pressed, theme.background),
             (_, true) => (theme.pressed, theme.text),
-            (Action::Shift | Action::Backspace, false) => (theme.special_key, theme.text),
-            (Action::Char(_), false) => (theme.key, theme.text),
+            (Action::Text(_) | Action::Space, false) => (theme.key, theme.text),
+            (_, false) => (theme.special_key, theme.text),
         };
         let to_pixels = Transform::from_scale(scale, scale);
-        let r = key.rect;
+        let r = placed.rect;
         if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, metrics.key_radius) {
             pixmap.fill_path(&shape, &paint(fill), FillRule::Winding, to_pixels, None);
         }
 
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        match key.action {
-            Action::Char(c) => {
-                if let Some(glyph) = self.font.as_ref().and_then(|font| font.glyph(keyboard.shown(c), metrics.font_size, cx, cy)) {
-                    pixmap.fill_path(&glyph, &paint(ink), FillRule::Winding, to_pixels, None);
+        let label = placed.key.label.as_str();
+        match action {
+            Action::Text(_) => {
+                // Long labels ("zł") are drawn a little smaller.
+                let size = if label.chars().count() > 1 { metrics.font_size * 0.85 } else { metrics.font_size };
+                self.text(pixmap, label, size, (cx, cy), ink, to_pixels);
+                if let Some(hint) = &placed.key.hint {
+                    let size = (metrics.font_size * 0.45).max(10.0);
+                    self.text(pixmap, hint, size, (r.x + r.w - size * 0.85, r.y + size * 0.95), theme.secondary_text, to_pixels);
                 }
             }
-            action => {
+            Action::Space => self.text(pixmap, label, metrics.font_size * 0.6, (cx, cy), theme.secondary_text, to_pixels),
+            Action::Symbols | Action::SymbolPage => self.text(pixmap, label, metrics.font_size * 0.7, (cx, cy), ink, to_pixels),
+            Action::Shift | Action::Backspace | Action::Enter | Action::Language => {
                 // Icons are drawn in a box of ±0.5 around the key's centre.
                 let size = metrics.font_size * 1.05;
                 let place = Transform::from_scale(size, size).post_translate(cx, cy).post_concat(to_pixels);
                 let stroke = Stroke { width: 0.09, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-                let (outline, filled) = icon(action, keyboard);
+                let (outline, filled) = icon(action, board.model.shift);
                 if let Some(outline) = outline {
                     if filled {
                         pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, place, None);
@@ -159,6 +171,28 @@ impl Renderer {
                     pixmap.stroke_path(&outline, &paint(ink), &stroke, place, None);
                 }
             }
+        }
+    }
+
+    /// The long-press choices above a held key.
+    fn popup(&self, pixmap: &mut PixmapMut, board: &Board, scale: f32) {
+        let (Some(popup), Some(placement)) = (board.popup(), board.placement()) else { return };
+        let (theme, metrics) = (&self.theme, &placement.metrics);
+        let to_pixels = Transform::from_scale(scale, scale);
+        let r = popup.rect;
+        if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, 14.0) {
+            pixmap.fill_path(&shape, &paint(theme.special_key), FillRule::Winding, to_pixels, None);
+        }
+        for (index, choice) in popup.choices.iter().enumerate() {
+            let x = r.x + index as f32 * popup.cell;
+            let selected = index == popup.selected;
+            if selected {
+                if let Some(shape) = rounded_rect(x + 3.0, r.y + 3.0, popup.cell - 6.0, r.h - 6.0, 12.0) {
+                    pixmap.fill_path(&shape, &paint(theme.accent), FillRule::Winding, to_pixels, None);
+                }
+            }
+            let ink = if selected { theme.background } else { theme.text };
+            self.text(pixmap, choice, metrics.font_size + 3.0, (x + popup.cell / 2.0, r.y + r.h / 2.0), ink, to_pixels);
         }
     }
 }
@@ -182,10 +216,10 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
     p.finish()
 }
 
-/// The icon of a key that has no letter, and whether it is filled in.
-fn icon(action: Action, keyboard: &Keyboard) -> (Option<Path>, bool) {
+/// The icon of a key that has no label, and whether it is filled in.
+fn icon(action: &Action, shift: Shift) -> (Option<Path>, bool) {
     let mut p = PathBuilder::new();
-    let mut lines = |points: &[(f32, f32)], close: bool| {
+    let lines = |p: &mut PathBuilder, points: &[(f32, f32)], close: bool| {
         p.move_to(points[0].0, points[0].1);
         for point in &points[1..] {
             p.line_to(point.0, point.1);
@@ -196,21 +230,35 @@ fn icon(action: Action, keyboard: &Keyboard) -> (Option<Path>, bool) {
     };
     let filled = match action {
         Action::Shift => {
-            lines(&[(0.0, -0.48), (0.5, 0.02), (0.22, 0.02), (0.22, 0.44), (-0.22, 0.44), (-0.22, 0.02), (-0.5, 0.02)], true);
-            keyboard.shift
+            // Caps lock: the arrow stands on a bar.
+            let (stem, bar) = if shift == Shift::Lock { (0.3, true) } else { (0.44, false) };
+            lines(&mut p, &[(0.0, -0.48), (0.5, 0.02), (0.22, 0.02), (0.22, stem), (-0.22, stem), (-0.22, 0.02), (-0.5, 0.02)], true);
+            if bar {
+                lines(&mut p, &[(-0.22, 0.46), (0.22, 0.46)], false);
+            }
+            shift != Shift::Lower
         }
         Action::Backspace => {
-            lines(&[(-0.62, 0.0), (-0.26, -0.38), (0.56, -0.38), (0.56, 0.38), (-0.26, 0.38)], true);
-            lines(&[(-0.02, -0.15), (0.28, 0.15)], false);
-            lines(&[(0.28, -0.15), (-0.02, 0.15)], false);
+            lines(&mut p, &[(-0.62, 0.0), (-0.26, -0.38), (0.56, -0.38), (0.56, 0.38), (-0.26, 0.38)], true);
+            lines(&mut p, &[(-0.02, -0.15), (0.28, 0.15)], false);
+            lines(&mut p, &[(0.28, -0.15), (-0.02, 0.15)], false);
             false
         }
         Action::Enter => {
-            lines(&[(0.42, -0.3), (0.42, 0.12), (-0.42, 0.12)], false);
-            lines(&[(-0.2, -0.1), (-0.42, 0.12), (-0.2, 0.34)], false);
+            lines(&mut p, &[(0.42, -0.3), (0.42, 0.12), (-0.42, 0.12)], false);
+            lines(&mut p, &[(-0.2, -0.1), (-0.42, 0.12), (-0.2, 0.34)], false);
             false
         }
-        Action::Char(_) => return (None, false),
+        Action::Language => {
+            // A globe: the outline, a meridian, the equator.
+            p.push_circle(0.0, 0.0, 0.44);
+            if let Some(meridian) = Rect::from_xywh(-0.2, -0.44, 0.4, 0.88) {
+                p.push_oval(meridian);
+            }
+            lines(&mut p, &[(-0.44, 0.0), (0.44, 0.0)], false);
+            false
+        }
+        _ => return (None, false),
     };
     (p.finish(), filled)
 }
