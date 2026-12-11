@@ -8,7 +8,8 @@
 //! `emoji` (the panel), `emoji-tones`, `emoji-search`, `emoji-row` (the row,
 //! the emoji key and an emoji suggested for "pizza"), `editing` (the text-editing
 //! panel), `image-chip` (a fresh `$CLIP_PNG` in the strip), `toolbar` (every
-//! toolbar button), `morse` (the Morse layout with "•—" keyed); `typing` shows ••• after the words. Emoji from
+//! toolbar button), `morse` (the Morse layout with "•—" keyed),
+//! `word-entry` (adding a word), `settings-dictionary` (the personal dictionary and shortcuts); `typing` shows ••• after the words. Emoji from
 //! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
 
 use std::time::Instant;
@@ -131,6 +132,25 @@ fn main() {
             for key in [Action::MorseDot, Action::MorseDash] {
                 tap(&mut board, key);
             }
+        }
+        "word-entry" => {
+            board.start_word_entry();
+            for key in ["o", "l", "d", "e", "n"] {
+                tap(&mut board, Action::Text(key.into()));
+            }
+        }
+        "settings-dictionary" => {
+            for word in ["Oldenburg", "Tastra", "Minisforum", "KWin", "Plasma", "Wayland", "Hunspell"] {
+                board.engine.add_user_word(word);
+            }
+            board.shortcuts.add("omw", "on my way");
+            board.shortcuts.add("ol", "Oldenburg");
+            let gear = board.gear().unwrap();
+            board.down(0, gear.x + 5.0, gear.y + 5.0, 0);
+            board.up(0, 0);
+            board.down(0, 500.0, 400.0, 0);
+            board.moved(0, 500.0, -9000.0, 0);
+            board.up(0, 0);
         }
         "emoji-row" => {
             for key in ["p", "i", "z", "z", "a"] {

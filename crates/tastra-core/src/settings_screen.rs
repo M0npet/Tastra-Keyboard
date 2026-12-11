@@ -47,12 +47,18 @@ pub enum Item {
     MorseCharacterTimeout,
     MorseWordTimeout,
     MorseKeyRepeat,
+    /// Gboard "add word": the word, then a shortcut, typed on the keys.
+    AddWord,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowKind {
     Section,
     Setting(Item),
+    /// A line of text (the heading of a list).
+    Label,
+    /// Words or shortcuts side by side, each removed with a tap.
+    Chips(Vec<ListChip>),
     /// The version and the licence.
     Footer,
 }
@@ -71,6 +77,28 @@ pub enum Value {
     Gradient(Option<(String, String)>, String),
     /// A button as wide as the row, with this text (the row has no label).
     Action(String),
+}
+
+/// A word of the personal dictionary or a shortcut, in a list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListChip {
+    /// What it shows ("word  ×", "omw → on my way  ×").
+    pub label: String,
+    /// Place in the list, before scrolling (y from the list's top).
+    pub rect: Rect,
+    /// A shortcut, not a word.
+    pub shortcut: bool,
+    /// Its place in `Lists::words` or `Lists::shortcuts`.
+    pub at: usize,
+}
+
+/// What the dictionary section lists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lists {
+    /// The personal dictionary.
+    pub words: Vec<String>,
+    /// "shortcut = expansion".
+    pub shortcuts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +152,12 @@ pub enum Outcome {
     Redraw,
     Close,
     Activate(Item, Side),
+    /// A word (`shortcut` false) or shortcut of the lists is to go: its
+    /// place in `Lists`.
+    Remove {
+        shortcut: bool,
+        at: usize,
+    },
 }
 
 /// Which half of a stepper was touched.
@@ -158,7 +192,7 @@ impl SettingsScreen {
     }
 
     /// The rows for these settings, kept where they are scrolled to.
-    pub fn rebuild(&mut self, settings: &Settings, model: &Model, portrait: bool) {
+    pub fn rebuild(&mut self, settings: &Settings, model: &Model, lists: &Lists, portrait: bool) {
         let row_h = if portrait { 58.0 } else { 52.0 };
         let section_h = if portrait { 46.0 } else { 42.0 };
         let button_w = if portrait { 170.0 } else { 150.0 };
@@ -343,6 +377,41 @@ impl SettingsScreen {
         section(&mut rows, &mut y, t.tr("Dictionary"));
         setting(&mut rows, &mut y, Item::Learning, t.tr("Local learning").into(), on_off(t, settings.learning), false);
         setting(&mut rows, &mut y, Item::ClearLearning, String::new(), Value::Action(t.tr("Clear learned words").into()), false);
+        // The personal dictionary and the shortcuts (the Qt version's).
+        let chip_h = if portrait { 40.0 } else { 34.0 };
+        let char_w = row_h * 0.17; // about a letter of the chips' text
+        let flow = |rows: &mut Vec<Row>, y: &mut f32, labels: Vec<String>, shortcut: bool| {
+            if labels.is_empty() {
+                return;
+            }
+            let (start, end, gap) = (left + 16.0, right, 8.0);
+            let (mut x, mut line) = (start, 0.0);
+            let mut chips = Vec::new();
+            for (at, label) in labels.into_iter().enumerate() {
+                let w = (24.0 + char_w * label.chars().count() as f32).min(end - start);
+                if x + w > end && x > start {
+                    x = start;
+                    line += chip_h + gap;
+                }
+                chips.push(ListChip { label, rect: Rect { x, y: *y + gap / 2.0 + line, w, h: chip_h }, shortcut, at });
+                x += w + gap;
+            }
+            let h = line + chip_h + gap;
+            rows.push(Row { kind: RowKind::Chips(chips), label: String::new(), value: Value::None, y: *y, h, button: None, dimmed: false });
+            *y += h;
+        };
+        let label = |rows: &mut Vec<Row>, y: &mut f32, text: String| {
+            rows.push(Row { kind: RowKind::Label, label: text, value: Value::None, y: *y, h: section_h, button: None, dimmed: false });
+            *y += section_h;
+        };
+        label(&mut rows, &mut y, t.tr1("Personal dictionary (%1) — tap a word to remove it", &lists.words.len().to_string()));
+        flow(&mut rows, &mut y, lists.words.iter().map(|word| format!("{word}  \u{D7}")).collect(), false);
+        setting(&mut rows, &mut y, Item::AddWord, String::new(), Value::Action(t.tr("＋ Add word").into()), false);
+        if !lists.shortcuts.is_empty() {
+            label(&mut rows, &mut y, t.tr1("Shortcuts (%1) — tap one to remove it", &lists.shortcuts.len().to_string()));
+            let shown = lists.shortcuts.iter().map(|line| format!("{}  \u{D7}", line.replacen(" = ", " \u{2192} ", 1))).collect();
+            flow(&mut rows, &mut y, shown, true);
+        }
 
         section(&mut rows, &mut y, t.tr("Advanced"));
         setting(&mut rows, &mut y, Item::Composition, t.tr("Underline word while typing").into(), on_off(t, settings.composition), false);
@@ -415,6 +484,13 @@ impl SettingsScreen {
             return Outcome::Nothing;
         }
         let Some(row) = self.row_at(drag.x, drag.start_y) else { return Outcome::Nothing };
+        if let RowKind::Chips(chips) = &row.kind {
+            let list_y = drag.start_y - self.view.y + self.scroll;
+            return chips
+                .iter()
+                .find(|chip| chip.rect.distance(drag.x, list_y) == 0.0)
+                .map_or(Outcome::Nothing, |chip| Outcome::Remove { shortcut: chip.shortcut, at: chip.at });
+        }
         let RowKind::Setting(item) = row.kind else { return Outcome::Nothing };
         if row.dimmed {
             return Outcome::Nothing;
@@ -513,6 +589,7 @@ pub fn activate(settings: &mut Settings, model: &Model, item: Item, side: Side) 
         Item::MorseKeyRepeat => flip(&mut settings.morse_key_repeat),
         Item::Learning => flip(&mut settings.learning),
         Item::ClearLearning => return true,
+        Item::AddWord => {} // the board opens the word entry
         Item::Composition => flip(&mut settings.composition),
         Item::NumberRow => flip(&mut settings.number_row),
         Item::KeyboardLayout => settings.layout_mode = next(&LAYOUT_MODES, &settings.layout_mode).to_string(),
@@ -533,7 +610,7 @@ mod tests {
     fn screen(settings: &Settings) -> SettingsScreen {
         let mut screen =
             SettingsScreen::new(Rect { x: 0.0, y: 50.0, w: 1000.0, h: 300.0 }, Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }, 0.0, 1000.0);
-        screen.rebuild(settings, &Model::default(), false);
+        screen.rebuild(settings, &Model::default(), &Lists::default(), false);
         screen
     }
 
@@ -553,7 +630,7 @@ mod tests {
         match screen.up(0) {
             Outcome::Activate(item, side) => {
                 let clear = activate(settings, &Model::default(), item, side);
-                screen.rebuild(settings, &Model::default(), false);
+                screen.rebuild(settings, &Model::default(), &Lists::default(), false);
                 clear
             }
             other => panic!("{other:?}"),
@@ -603,5 +680,26 @@ mod tests {
         s.up(0);
         s.down(1, 10.0, 10.0);
         assert_eq!(s.up(1), Outcome::Close);
+    }
+
+    #[test]
+    fn words_and_shortcuts_are_listed_and_removed_with_a_tap() {
+        let settings = Settings { ui_language: "en".into(), ..Settings::default() };
+        let mut s = screen(&settings);
+        let lists = Lists { words: (0..30).map(|n| format!("word{n}")).collect(), shortcuts: vec!["omw = on my way".into()] };
+        s.rebuild(&settings, &Model::default(), &lists, false);
+        let chips: Vec<&ListChip> =
+            s.rows.iter().flat_map(|row| if let RowKind::Chips(c) = &row.kind { c.iter().collect() } else { Vec::new() }).collect();
+        assert_eq!(chips.len(), 31);
+        assert_eq!(chips[0].label, "word0  \u{D7}");
+        assert_eq!(chips[30].label, "omw \u{2192} on my way  \u{D7}");
+        assert!(chips.iter().all(|chip| chip.rect.x + chip.rect.w <= 1000.0), "they wrap inside the column");
+        assert!(chips[29].rect.y > chips[0].rect.y, "more than one line");
+        assert!(s.rows.iter().any(|row| row.kind == RowKind::Label && row.label == "Personal dictionary (30) — tap a word to remove it"));
+        let target = chips[30].rect;
+        s.scroll = (target.y - 20.0).clamp(0.0, s.max_scroll());
+        s.down(0, target.x + 5.0, s.view.y + target.y + 5.0 - s.scroll);
+        assert_eq!(s.up(0), Outcome::Remove { shortcut: true, at: 0 });
+        assert!(row(&s, Item::AddWord).button.is_some());
     }
 }

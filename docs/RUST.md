@@ -150,10 +150,12 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   type it); a pause (character timeout), Space or any other key sends the
   sign, Backspace takes back a dot or dash; word timeout and key repeat in
   the settings.
+- Settings → Dictionary: the personal dictionary and the shortcuts as
+  lists (tap one to remove it) and "＋ Add word": the word, then an
+  optional shortcut, typed on the keys in place of the strip (✓ or Enter
+  goes on, ✕ adds nothing).
 
-Not yet: a photo behind the keys, voice, sounds, adding words and
-shortcuts on the keyboard and the personal dictionary as a list, key
-popups, resize.
+Not yet: a photo behind the keys, voice, sounds, key popups, resize.
 
 ## How it stays light
 

@@ -23,7 +23,7 @@ use crate::lexicon::{Lexicon, Paths};
 use crate::model::{Action, Arrangement, Model, Shift, LANGUAGES, MORSE};
 use crate::morse::{self, Keyer};
 use crate::settings::Settings;
-use crate::settings_screen::{self, Outcome, SettingsScreen};
+use crate::settings_screen::{self, Item, Lists, Outcome, SettingsScreen};
 use crate::shortcuts::Shortcuts;
 
 /// X11 keysyms, as `zwp_input_method_context_v1.keysym` wants them.
@@ -105,6 +105,33 @@ pub struct EmojiSearch {
     /// The field with the query.
     pub field: Rect,
     pub results: Vec<(String, Rect)>,
+}
+
+/// Gboard "add word" (Settings → Dictionary → Add word): the word, then an
+/// optional shortcut, typed on the keyboard's own keys in place of the strip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordEntry {
+    /// The shortcut is asked for now (the word is `word`).
+    pub shortcut_step: bool,
+    /// What is typed so far.
+    pub text: String,
+    pub word: String,
+    /// "New word" or "Shortcut (optional)".
+    pub prompt: String,
+    /// ✕: nothing is added.
+    pub close: Rect,
+    pub field: Rect,
+    /// ✓ (or Enter): on to the shortcut, then done.
+    pub confirm: Rect,
+    /// Where the settings were scrolled to: they come back there.
+    scroll: f32,
+}
+
+impl WordEntry {
+    /// ✓ does something: a word was typed, or the shortcut is optional.
+    pub fn ready(&self) -> bool {
+        self.shortcut_step || !self.text.is_empty()
+    }
 }
 
 /// A word or phrase in the strip above the keys.
@@ -245,6 +272,9 @@ pub struct Board {
     morse_send_at: Option<u64>,
     /// When a pause after a sent sign ends the word (the word timeout).
     morse_space_at: Option<u64>,
+    word_entry: Option<WordEntry>,
+    /// A finger on the word entry's ✓ (true) or ✕.
+    held_entry: Option<(i32, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -323,12 +353,10 @@ impl Board {
             }
             if self.screen.is_some() {
                 let scroll = self.screen.as_ref().map_or(0.0, |screen| screen.scroll);
-                self.open_settings();
-                let portrait = self.portrait();
-                if let Some(screen) = &mut self.screen {
-                    screen.scroll = scroll;
-                    screen.rebuild(&self.settings, &self.model, portrait);
-                }
+                self.open_settings_at(scroll);
+            }
+            if self.word_entry.is_some() {
+                self.layout_word_entry();
             }
         }
     }
@@ -402,7 +430,7 @@ impl Board {
             self.relayout();
         }
         if let Some(mut screen) = self.screen.take() {
-            screen.rebuild(&self.settings, &self.model, self.portrait());
+            screen.rebuild(&self.settings, &self.model, &self.lists(), self.portrait());
             self.screen = Some(screen);
             self.redraw_all();
         }
@@ -444,7 +472,7 @@ impl Board {
         let strip = placement.metrics.strip_height;
         let view = Rect { x: 0.0, y: strip, w: placement.width as f32, h: placement.height as f32 - strip };
         let mut screen = SettingsScreen::new(view, back, left, width);
-        screen.rebuild(&self.settings, &self.model, self.portrait());
+        screen.rebuild(&self.settings, &self.model, &self.lists(), self.portrait());
         self.cancel();
         self.close_emoji();
         self.close_clipboard();
@@ -452,6 +480,116 @@ impl Board {
         self.screen = Some(screen);
         self.redraw_all();
         self.after_engine();
+    }
+
+    /// The settings, scrolled as they were.
+    fn open_settings_at(&mut self, scroll: f32) {
+        self.open_settings();
+        let (lists, portrait) = (self.lists(), self.portrait());
+        if let Some(screen) = &mut self.screen {
+            screen.scroll = scroll;
+            screen.rebuild(&self.settings, &self.model, &lists, portrait);
+        }
+    }
+
+    /// The personal dictionary and the shortcuts, for the settings.
+    fn lists(&self) -> Lists {
+        Lists { words: self.engine.lexicon.user_words(), shortcuts: self.shortcuts.list() }
+    }
+
+    /// The word entry, while a word is being added.
+    pub fn word_entry(&self) -> Option<&WordEntry> {
+        self.word_entry.as_ref()
+    }
+
+    /// Gboard "add word", from the settings: the word, then an optional
+    /// shortcut, typed on the keys.
+    pub fn start_word_entry(&mut self) {
+        let scroll = self.screen.as_ref().map_or(0.0, |screen| screen.scroll);
+        self.close_settings();
+        self.stop_emoji_search();
+        self.engine.commit_composition();
+        self.word_entry = Some(WordEntry {
+            shortcut_step: false,
+            text: String::new(),
+            word: String::new(),
+            prompt: String::new(),
+            close: Rect::default(),
+            field: Rect::default(),
+            confirm: Rect::default(),
+            scroll,
+        });
+        self.layout_word_entry();
+        self.after_engine();
+    }
+
+    /// The entry's prompt in the interface language and its parts in the strip.
+    fn layout_word_entry(&mut self) {
+        let (Some(placement), Some((left, width))) = (&self.placement, self.column()) else { return };
+        let h = placement.metrics.strip_height;
+        let text_size = placement.metrics.font_size * 0.6;
+        let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
+        let Some(entry) = &mut self.word_entry else { return };
+        entry.prompt = texts.tr(if entry.shortcut_step { "Shortcut (optional)" } else { "New word" }).to_string();
+        let size = h - 10.0;
+        entry.close = Rect { x: left + 4.0, y: 5.0, w: size, h: size };
+        entry.confirm = Rect { x: left + width - 4.0 - size, y: 5.0, w: size, h: size };
+        // The prompt takes about its text's width (the drawing fits it in).
+        let prompt = (text_size * 0.55 * entry.prompt.chars().count() as f32 + 14.0).min(width * 0.35);
+        let x = entry.close.x + size + 14.0 + prompt;
+        entry.field = Rect { x, y: 5.0, w: (entry.confirm.x - 14.0 - x).max(40.0), h: size };
+        self.chips_dirty = true;
+    }
+
+    /// ✕: nothing is added; back to the settings.
+    fn stop_word_entry(&mut self) {
+        let Some(entry) = self.word_entry.take() else { return };
+        self.held_entry = None;
+        self.open_settings_at(entry.scroll);
+    }
+
+    /// ✓ or Enter: the word, then the shortcut; the word goes into the
+    /// personal dictionary, the shortcut into the shortcuts file.
+    fn confirm_word_entry(&mut self) {
+        let Some(entry) = &mut self.word_entry else { return };
+        if !entry.shortcut_step {
+            if entry.text.is_empty() {
+                return;
+            }
+            entry.word = std::mem::take(&mut entry.text);
+            entry.shortcut_step = true;
+            self.layout_word_entry();
+            return self.after_engine();
+        }
+        let (word, shortcut) = (entry.word.clone(), entry.text.to_lowercase());
+        self.engine.add_user_word(&word);
+        if !shortcut.is_empty() {
+            self.shortcuts.add(&shortcut, &word);
+        }
+        self.stop_word_entry();
+    }
+
+    /// A key typed into the word entry: a word keeps the capitals typed with
+    /// Shift ("Oldenburg"), a shortcut is matched in lowercase.
+    fn type_into_entry(&mut self, text: &str) -> bool {
+        let Some(entry) = &mut self.word_entry else { return false };
+        if text == "\u{8}" {
+            entry.text.pop();
+        } else if !text.trim().is_empty() {
+            entry.text.push_str(&if entry.shortcut_step { text.to_lowercase() } else { text.to_string() });
+        }
+        if self.model.shift == Shift::Once {
+            self.model.consume_shift_after_letter();
+            self.auto_shift = false;
+            self.relayout();
+        }
+        self.chips_dirty = true;
+        true
+    }
+
+    /// The emoji search or the word entry takes what is typed.
+    fn inline_field(&self) -> bool {
+        self.emoji_search.is_some() || self.word_entry.is_some()
     }
 
     pub fn close_settings(&mut self) {
@@ -591,6 +729,9 @@ impl Board {
 
     /// A key typed while the emoji search is on: into the query.
     fn type_into_search(&mut self, text: &str) -> bool {
+        if self.type_into_entry(text) {
+            return true;
+        }
         let Some(search) = &mut self.emoji_search else { return false };
         match text {
             "\u{8}" => {
@@ -631,6 +772,22 @@ impl Board {
             Outcome::Nothing => {}
             Outcome::Redraw => self.dirty = Dirty::All,
             Outcome::Close => self.close_settings(),
+            Outcome::Activate(Item::AddWord, _) => self.start_word_entry(),
+            Outcome::Remove { shortcut, at } => {
+                let lists = self.lists();
+                if shortcut {
+                    if let Some(key) = lists.shortcuts.get(at).and_then(|line| line.split(" = ").next()) {
+                        self.shortcuts.remove(key);
+                    }
+                } else if let Some(word) = lists.words.get(at) {
+                    self.engine.lexicon.remove_user_word(word);
+                }
+                let (lists, portrait) = (self.lists(), self.portrait());
+                if let Some(screen) = &mut self.screen {
+                    screen.rebuild(&self.settings, &self.model, &lists, portrait);
+                }
+                self.redraw_all();
+            }
             Outcome::Activate(item, side) => {
                 let mut settings = self.settings.clone();
                 if settings_screen::activate(&mut settings, &self.model, item, side) {
@@ -787,7 +944,7 @@ impl Board {
         let portrait = m.content_width_ratio == Metrics::PORTRAIT.content_width_ratio;
         let (tool_w, spacing) = if portrait { (52.0, 18.0) } else { (46.0, 14.0) };
         let more_w = tool_w + 8.0;
-        let chips: Vec<Chip> = if self.emoji_search.is_some() {
+        let chips: Vec<Chip> = if self.inline_field() {
             Vec::new()
         } else if self.morse.pending() {
             self.morse_chips(left, content, m.strip_height, m.font_size * 0.78, portrait)
@@ -834,7 +991,7 @@ impl Board {
         if words {
             let rect = Rect { x: left + content - more_w, y: 5.0, w: more_w, h: m.strip_height - 10.0 };
             tools.push(Tool { id: "more", rect });
-        } else if chips.is_empty() && self.emoji_search.is_none() {
+        } else if chips.is_empty() && !self.inline_field() {
             // No words: the toolbar (‹ first when it stands in for words).
             let mut ids: Vec<&'static str> = match &self.settings.toolbar_items {
                 Some(ids) => ids.iter().filter_map(|id| TOOLS.into_iter().find(|have| *have == id.as_str())).collect(),
@@ -1357,7 +1514,7 @@ impl Board {
     /// (LatinIME's delete pointer, as in the Qt version); otherwise each step
     /// deletes a character.
     fn delete_slide(&mut self, pointer: i32, step: usize, done: usize) {
-        let selects = self.can_select() && !self.field.secure && self.emoji_search.is_none();
+        let selects = self.can_select() && !self.field.secure && !self.inline_field();
         let step = step.min(64);
         if selects {
             if done == 0 && step > 0 {
@@ -1415,6 +1572,14 @@ impl Board {
             return;
         }
         let strip = self.placement.as_ref().map_or(0.0, |p| p.metrics.strip_height);
+        if let Some(entry) = self.word_entry.as_ref().filter(|_| y < strip) {
+            let (close, confirm) = (entry.close.distance(x, y) < 8.0, entry.confirm.distance(x, y) < 8.0);
+            self.finish();
+            if close || confirm {
+                self.held_entry = Some((pointer, confirm));
+            }
+            return;
+        }
         if let Some(search) = self.emoji_search.as_ref().filter(|_| y < strip) {
             let result = search.results.iter().position(|(_, rect)| rect.distance(x, y) == 0.0);
             let close = search.close.distance(x, y) < 8.0;
@@ -1566,6 +1731,9 @@ impl Board {
                 _ => self.update_chips(),
             };
         }
+        if let Some((_, confirm)) = self.held_entry.take_if(|(held, _)| *held == pointer) {
+            return if confirm { self.confirm_word_entry() } else { self.stop_word_entry() };
+        }
         if let Some((_, result)) = self.held_search.take_if(|(held, _)| *held == pointer) {
             let glyph = result.and_then(|at| self.emoji_search.as_ref()?.results.get(at).map(|(glyph, _)| glyph.clone()));
             match glyph {
@@ -1654,6 +1822,7 @@ impl Board {
         self.held_chip = None;
         self.held_gear = None;
         self.held_search = None;
+        self.held_entry = None;
         if let Some(screen) = &mut self.screen {
             screen.cancel();
         }
@@ -1685,7 +1854,7 @@ impl Board {
         let Some(held) = self.held.take() else { return };
         if let Some((_, words)) = held.delete_slide {
             // The words the slide selected go.
-            if words > 0 && self.can_select() && !self.field.secure && self.emoji_search.is_none() {
+            if words > 0 && self.can_select() && !self.field.secure && !self.inline_field() {
                 self.engine.chord(Chord::plain(ChordKey::Backspace));
             }
             self.mark(held.key);
@@ -1723,7 +1892,7 @@ impl Board {
 
     /// The letter of a key a glide can pass.
     fn glide_letter(&self, key: usize) -> Option<char> {
-        if self.glide_disabled || self.model.symbols_active() || self.emoji_search.is_some() {
+        if self.glide_disabled || self.model.symbols_active() || self.inline_field() {
             return None;
         }
         let Action::Text(text) = self.action(key)? else { return None };
@@ -1859,6 +2028,7 @@ impl Board {
             Action::Space if self.type_into_search(" ") => {}
             Action::Space => self.engine.space(),
             Action::Backspace => return self.backspace(),
+            Action::Enter if self.word_entry.is_some() => return self.confirm_word_entry(),
             Action::Enter if self.emoji_search.is_some() => self.stop_emoji_search(),
             Action::Enter => self.engine.enter(),
             Action::Emoji(glyph) => return self.insert_emoji(&glyph),
@@ -2020,6 +2190,9 @@ impl Board {
         self.close_clipboard();
         self.close_editing();
         self.stop_emoji_search();
+        if self.word_entry.take().is_some() {
+            self.redraw_all();
+        }
         self.engine.remember_composition_before_deactivation();
         self.new_field();
     }
@@ -2067,7 +2240,7 @@ impl Board {
     /// cursor leaves it, unless the user set Shift.
     fn update_auto_shift(&mut self) {
         // The emoji search is typed in lowercase.
-        let wanted = !self.model.symbols_active() && self.emoji_search.is_none() && self.engine.wants_auto_uppercase();
+        let wanted = !self.model.symbols_active() && !self.inline_field() && self.engine.wants_auto_uppercase();
         if wanted && self.model.shift == Shift::Lower {
             self.model.shift = Shift::Once;
             self.auto_shift = true;
@@ -3265,5 +3438,92 @@ mod morse_tests {
         assert_eq!(settings.morse_character_timeout, 1200);
         settings_screen::activate(&mut settings, &b.model, settings_screen::Item::LetterLayout, settings_screen::Side::Plus);
         assert!(!settings.layout_variants.contains_key("en"), "Morse is the last layout: back to QWERTY");
+    }
+}
+
+#[cfg(test)]
+mod word_entry_tests {
+    use super::*;
+
+    fn board() -> Board {
+        let mut board = Board::default();
+        board.apply_settings(Settings { ui_language: "en".into(), ..Settings::default() });
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.new_field();
+        board.set_surrounding("", 0, 0, 0);
+        board
+    }
+
+    fn tap(board: &mut Board, action: Action) {
+        let rect = board.placement().unwrap().keys.iter().find(|placed| placed.key.action == action).unwrap().rect;
+        board.down(0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, 0);
+        board.up(0, 0);
+    }
+
+    fn type_letters(board: &mut Board, letters: &str) {
+        for letter in letters.chars() {
+            if letter.is_uppercase() {
+                tap(board, Action::Shift);
+            }
+            tap(board, Action::Text(letter.to_lowercase().to_string()));
+        }
+    }
+
+    fn mid(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn a_word_and_its_shortcut_are_added_from_the_settings() {
+        let mut b = board();
+        b.open_settings();
+        b.screen_outcome(Outcome::Activate(Item::AddWord, settings_screen::Side::Plus));
+        assert!(b.settings_screen().is_none(), "the keys come back for typing");
+        let entry = b.word_entry().unwrap();
+        assert_eq!(entry.prompt, "New word");
+        assert!(!entry.ready());
+        assert!(!b.model.uppercase(), "no capital by itself");
+        type_letters(&mut b, "Oldenbur");
+        tap(&mut b, Action::Text("g".into()));
+        tap(&mut b, Action::Space);
+        assert_eq!(b.word_entry().unwrap().text, "Oldenburg");
+        assert!(b.take_outputs().iter().all(|op| !matches!(op, Op::Commit(text) if !text.is_empty())), "nothing reaches the field");
+        tap(&mut b, Action::Enter);
+        let entry = b.word_entry().unwrap();
+        assert_eq!(entry.prompt, "Shortcut (optional)");
+        assert!(entry.ready());
+        type_letters(&mut b, "OLx");
+        tap(&mut b, Action::Backspace);
+        assert_eq!(b.word_entry().unwrap().text, "ol", "a shortcut is lowercase");
+        let ok = mid(b.word_entry().unwrap().confirm);
+        b.down(0, ok.0, ok.1, 0);
+        b.up(0, 0);
+        assert!(b.word_entry().is_none());
+        assert!(b.settings_screen().is_some(), "back in the settings");
+        assert_eq!(b.engine.lexicon.user_words(), ["Oldenburg"]);
+        assert_eq!(b.shortcuts.expansion("ol"), Some("Oldenburg"));
+        let rows = &b.settings_screen().unwrap().rows;
+        assert!(rows.iter().any(|row| row.label == "Personal dictionary (1) — tap a word to remove it"));
+        // A tap on a chip removes it.
+        b.screen_outcome(Outcome::Remove { shortcut: true, at: 0 });
+        assert_eq!(b.shortcuts.expansion("ol"), None);
+        b.screen_outcome(Outcome::Remove { shortcut: false, at: 0 });
+        assert!(b.engine.lexicon.user_words().is_empty());
+    }
+
+    #[test]
+    fn the_cross_adds_nothing() {
+        let mut b = board();
+        b.open_settings();
+        b.screen_outcome(Outcome::Activate(Item::AddWord, settings_screen::Side::Plus));
+        tap(&mut b, Action::Enter);
+        assert!(!b.word_entry().unwrap().shortcut_step, "no word: Enter waits");
+        type_letters(&mut b, "abc");
+        let close = mid(b.word_entry().unwrap().close);
+        b.down(0, close.0, close.1, 0);
+        b.up(0, 0);
+        assert!(b.word_entry().is_none());
+        assert!(b.engine.lexicon.user_words().is_empty());
+        assert!(b.settings_screen().is_some());
     }
 }

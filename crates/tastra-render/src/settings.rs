@@ -28,6 +28,32 @@ impl Renderer {
                     let text_y = y + row.h * 0.62;
                     self.text_at(pixmap, &row.label, font_size * 0.6, screen.left + 8.0, text_y, screen.width, false, theme.accent, scale);
                 }
+                RowKind::Label => {
+                    self.text_at(
+                        pixmap,
+                        &row.label,
+                        font_size * 0.62,
+                        screen.left + 16.0,
+                        cy,
+                        screen.width - 24.0,
+                        false,
+                        theme.text,
+                        scale,
+                    );
+                }
+                RowKind::Chips(chips) => {
+                    for chip in chips {
+                        let r = tastra_core::geometry::Rect { y: top + chip.rect.y, ..chip.rect };
+                        if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, r.h / 2.0) {
+                            pixmap.fill_path(&shape, &paint(theme.key), FillRule::Winding, to_pixels, None);
+                        }
+                        if let Some(border) = crate::ring(r.x, r.y, r.w, r.h, r.h / 2.0, 1.0) {
+                            pixmap.fill_path(&border, &paint(theme.border), FillRule::EvenOdd, to_pixels, None);
+                        }
+                        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                        self.text_at(pixmap, &chip.label, font_size * 0.56, cx, cy, r.w - 16.0, true, theme.text, scale);
+                    }
+                }
                 RowKind::Footer => {
                     let middle = screen.left + screen.width / 2.0;
                     self.text_at(pixmap, &row.label, font_size * 0.5, middle, cy, screen.width - 16.0, true, theme.secondary_text, scale);

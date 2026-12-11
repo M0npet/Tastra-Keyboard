@@ -196,6 +196,9 @@ impl Renderer {
         if let Some(search) = board.emoji_search() {
             return self.search_bar(pixmap, board, search, scale);
         }
+        if let Some(entry) = board.word_entry() {
+            return self.word_entry_bar(pixmap, entry, placement.metrics.font_size, scale);
+        }
         if let Some(gear) = board.gear() {
             self.icon_in(pixmap, gear, Icon::Gear, self.theme.secondary_text, size * 1.3, scale);
         }
@@ -240,6 +243,42 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Gboard "add word" in the strip: ✕, the prompt, what is typed, ✓.
+    fn word_entry_bar(&self, pixmap: &mut PixmapMut, entry: &tastra_core::board::WordEntry, font_size: f32, scale: f32) {
+        let theme = &self.theme;
+        let to_pixels = Transform::from_scale(scale, scale);
+        let size = font_size * 0.6;
+        let circle = |pixmap: &mut PixmapMut, r: tastra_core::geometry::Rect, color: Rgba| {
+            if let Some(circle) = PathBuilder::from_circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0) {
+                pixmap.fill_path(&circle, &paint(color), FillRule::Winding, to_pixels, None);
+            }
+        };
+        let c = entry.close;
+        circle(pixmap, c, theme.key);
+        self.text_at(pixmap, "\u{2715}", size, c.x + c.w / 2.0, c.y + c.h / 2.0, c.w, true, theme.text, scale);
+        let f = entry.field;
+        let prompt_x = c.x + c.w + 14.0;
+        self.text_at(
+            pixmap,
+            &entry.prompt,
+            size * 0.9,
+            prompt_x,
+            f.y + f.h / 2.0,
+            f.x - prompt_x - 10.0,
+            false,
+            theme.secondary_text,
+            scale,
+        );
+        if let Some(shape) = rounded_rect(f.x, f.y, f.w, f.h, f.h / 2.0) {
+            pixmap.fill_path(&shape, &paint(theme.key), FillRule::Winding, to_pixels, None);
+        }
+        self.text_at(pixmap, &entry.text, size * 1.05, f.x + 14.0, f.y + f.h / 2.0, f.w - 28.0, false, theme.text, scale);
+        let ok = entry.confirm;
+        circle(pixmap, ok, theme.selected);
+        let ink = if entry.ready() { theme.accent } else { theme.secondary_text };
+        self.text_at(pixmap, "\u{2713}", size * 1.1, ok.x + ok.w / 2.0, ok.y + ok.h / 2.0, ok.w, true, ink, scale);
     }
 
     /// A chip of the Morse strip (the Qt version's): the keyed code and its
