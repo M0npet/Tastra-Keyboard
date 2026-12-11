@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 use tastra_core::board::Board;
 use tastra_core::geometry::{Metrics, Placement};
 use tastra_core::model::Action;
+use wayland_protocols::ext::data_control::v1::server::{
+    ext_data_control_device_v1::ExtDataControlDeviceV1,
+    ext_data_control_manager_v1::{self, ExtDataControlManagerV1},
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+    ext_data_control_source_v1::ExtDataControlSourceV1,
+};
 use wayland_protocols::wp::fractional_scale::v1::server::{
     wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
     wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -92,6 +98,9 @@ struct Server {
     /// Offer xdg-output, viewporter and a fractional scale of 1.5.
     fractional: bool,
     input_method: Option<ZwpInputMethodV1>,
+    /// The keyboard's clipboard device, and what a copy holds.
+    clipboard_device: Option<ExtDataControlDeviceV1>,
+    copied: Vec<u8>,
     touch: Option<WlTouch>,
     surface: Option<WlSurface>,
     panels: u32,
@@ -146,6 +155,46 @@ global!(WlOutput, |state, output| {
     output.scale(scale);
     output.done();
 });
+
+global!(ExtDataControlManagerV1, |_state, _resource| {});
+silent!(ExtDataControlDeviceV1: (), ExtDataControlSourceV1: ());
+
+impl Dispatch<ExtDataControlManagerV1, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ExtDataControlManagerV1,
+        request: ext_data_control_manager_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_manager_v1::Request::GetDataDevice { id, .. } => state.clipboard_device = Some(init.init(id, ())),
+            ext_data_control_manager_v1::Request::CreateDataSource { id } => {
+                init.init(id, ());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ExtDataControlOfferV1,
+        request: ext_data_control_offer_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        if let ext_data_control_offer_v1::Request::Receive { fd, .. } = request {
+            // The copying application writes and closes its end.
+            std::io::Write::write_all(&mut File::from(fd), &state.copied).unwrap();
+        }
+    }
+}
 
 silent!(WlOutput: (), WlCallback: (), WlBuffer: BufferInfo, WlTouch: (), ZwpInputMethodV1: (), ZxdgOutputV1: (), WpFractionalScaleV1: (), ZwpInputPanelSurfaceV1: ());
 
@@ -429,6 +478,7 @@ impl Harness {
         handle.create_global::<Server, WlOutput, ()>(2, ());
         handle.create_global::<Server, ZwpInputMethodV1, ()>(1, ());
         handle.create_global::<Server, ZwpInputPanelV1, ()>(1, ());
+        handle.create_global::<Server, ExtDataControlManagerV1, ()>(1, ());
         if fractional {
             handle.create_global::<Server, ZxdgOutputManagerV1, ()>(3, ());
             handle.create_global::<Server, WpViewporter, ()>(1, ());
@@ -732,4 +782,34 @@ fn panel_at_scale_1() {
 #[test]
 fn panel_at_fractional_scale() {
     scenario(true);
+}
+
+#[test]
+fn the_clipboard_through_data_control() {
+    let mut h = Harness::new(false);
+    h.until("the keyboard to connect", |s| s.input_method.is_some() && s.touch.is_some());
+    let _context = h.activate(1);
+    h.until_up();
+    h.until("the clipboard device", |s| s.clipboard_device.is_some());
+    // An application copies a text with a phone number in it.
+    let text = "Call +49 151 2345 6789 today";
+    h.server.copied = text.as_bytes().to_vec();
+    let device = h.server.clipboard_device.clone().unwrap();
+    let offer = device.client().unwrap().create_resource::<ExtDataControlOfferV1, (), Server>(&h.display.handle(), 1, ()).unwrap();
+    device.data_offer(&offer);
+    offer.offer("text/plain;charset=utf-8".into());
+    device.selection(Some(&offer));
+    h.wait(Duration::from_millis(200));
+    // The strip offers it and its phone number: a tap on the number pastes it.
+    let mut board = Board::default();
+    board.resize(1280, Metrics::for_screen(1280, 800));
+    board.clipboard_changed(tastra_core::clipboard::Content::Text(text.into()), 0);
+    let part = board.chips()[1].rect;
+    let (touch, surface) = (h.server.touch.clone().unwrap(), h.server.surface.clone().unwrap());
+    touch.down(100, 0, &surface, 0, f64::from(part.x + part.w / 2.0), f64::from(part.y + part.h / 2.0));
+    touch.frame();
+    touch.up(101, 0, 0);
+    touch.frame();
+    h.until_sent(1);
+    assert_eq!(h.server.sent.last(), Some(&Sent::Text(1, "+49 151 2345 6789".into())));
 }

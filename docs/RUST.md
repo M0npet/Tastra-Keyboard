@@ -119,8 +119,17 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   (CBDT/PNG; sbix too), the file mapped into memory; sequences (flags,
   skin tones, families) are shaped by HarfBuzz, loaded with `dlopen`.
 
-Not yet: a photo behind the keys, clipboard, editing panel, voice, Morse,
-sounds, shortcuts.
+- Clipboard through `ext-data-control-v1` (KWin gives an input panel no
+  focus): the toolbar in an empty strip (clipboard, emoji), the clipboard
+  panel (what is copied now, Paste, Clear history; the history for an hour,
+  pinned items kept, a long press pins, × removes, images as PNG pictures),
+  a fresh copy and the addresses, numbers and dates in it offered in the
+  strip for a minute; password managers' secrets are pasted but never kept.
+  An image from the history goes on the clipboard; pasting it with Ctrl+V
+  (KDE fake-input) is not there yet.
+
+Not yet: a photo behind the keys, editing panel, voice, Morse, sounds,
+shortcuts.
 
 ## How it stays light
 

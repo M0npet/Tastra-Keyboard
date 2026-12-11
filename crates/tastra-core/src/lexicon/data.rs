@@ -299,6 +299,8 @@ pub struct Paths {
     pub emoji: Vec<PathBuf>,
     /// Unicode's `emoji-test.txt`; the built-in short list if `None`.
     pub emoji_test: Option<PathBuf>,
+    /// Where pinned clipboard images are kept (the first is written to).
+    pub clipboard_images: Vec<PathBuf>,
 }
 
 impl Paths {
@@ -330,6 +332,8 @@ impl Paths {
             learning: Some(user_data.join("learned")),
             emoji: in_data("emoji"),
             emoji_test: crate::emoji::system_file(),
+            // Ours, then the Qt version's (QStandardPaths' AppLocalDataLocation).
+            clipboard_images: vec![user_data.join("clipboard-images"), user_data.join("tastra/clipboard-images")],
         }
     }
 

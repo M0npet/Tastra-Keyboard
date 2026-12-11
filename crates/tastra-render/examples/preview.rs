@@ -4,6 +4,7 @@
 //! `cargo run --release -p tastra-render --example preview -- out.png [width] [scale] [state]`
 //! where state is `en`, `ru`, `symbols`, `popup`, `typing` (a word being typed),
 //! `settings`, `settings-theme` (scrolled to the theme), `light`, `teal`, `ocean`,
+//! `clipboard` (the panel), `clipboard-strip` (a fresh copy in the strip),
 //! `emoji` (the panel), `emoji-tones`, `emoji-search`, `emoji-row` (the row,
 //! the emoji key and an emoji suggested for "pizza"). Emoji from
 //! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
@@ -92,6 +93,17 @@ fn main() {
             board.start_emoji_search();
             for key in ["h", "e", "a", "r"] {
                 tap(&mut board, Action::Text(key.into()));
+            }
+        }
+        "clipboard" | "clipboard-strip" => {
+            // A copied picture: `$CLIP_PNG`.
+            let png = std::env::var_os("CLIP_PNG").and_then(|path| std::fs::read(path).ok());
+            if let Some(png) = png {
+                board.clipboard_changed(tastra_core::clipboard::Content::Image(std::rc::Rc::new(png), "image/png".into()), 0);
+            }
+            board.clipboard_changed(tastra_core::clipboard::Content::Text("Meeting 12.03.2027 at 14:30, call +49 151 2345 6789".into()), 0);
+            if state == "clipboard" {
+                board.open_clipboard();
             }
         }
         "emoji-row" => {

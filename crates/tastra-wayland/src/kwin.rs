@@ -56,7 +56,10 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
+use crate::datacontrol::DataControl;
 use crate::shm::{BufferId, Pool};
+use tastra_core::clipboard::Request;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 
 /// Without a frame callback for this long (the compositor does not show the
 /// panel right now), the slide moves on by the clock.
@@ -74,6 +77,7 @@ pub fn run(conn: Connection) -> Result<(), Box<dyn Error>> {
     queue.roundtrip(&mut app)?; // the globals
     queue.roundtrip(&mut app)?; // the screen's size and scale
     app.check_globals()?;
+    app.start_clipboard();
 
     loop {
         if TERMINATED.load(Ordering::Relaxed) {
@@ -85,14 +89,18 @@ pub fn run(conn: Connection) -> Result<(), Box<dyn Error>> {
         app.update();
         not_ready_is_fine(queue.flush())?;
         if let Some(guard) = queue.prepare_read() {
-            let mut fd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: one valid pollfd; the fd is open while `guard` lives.
-            let ready = unsafe { libc::poll(&mut fd, 1, app.timeout_ms()) };
-            if ready > 0 {
+            // The Wayland socket and the clipboard's pipes.
+            let mut fds = vec![libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            fds.extend(app.clipboard.as_ref().map(DataControl::poll_fds).unwrap_or_default());
+            // SAFETY: valid pollfds; the fds are open while `guard` and the
+            // clipboard's pipes live.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, app.timeout_ms()) };
+            if ready > 0 && fds[0].revents != 0 {
                 not_ready_is_fine(guard.read().map(drop))?;
             }
         }
         queue.dispatch_pending(&mut app)?;
+        app.exchange_clipboard();
     }
 }
 
@@ -157,7 +165,7 @@ struct Screen {
     logical: Option<(i32, i32)>,
 }
 
-struct App {
+pub(crate) struct App {
     qh: QueueHandle<App>,
     started: Instant,
 
@@ -169,6 +177,9 @@ struct App {
     fractional_scales: Option<WpFractionalScaleManagerV1>,
     input_method: Option<ZwpInputMethodV1>,
     input_panel: Option<ZwpInputPanelV1>,
+    data_control: Option<ExtDataControlManagerV1>,
+    /// The desktop clipboard, if the compositor offers ext-data-control.
+    clipboard: Option<DataControl>,
     screen: Screen,
 
     touch: Option<WlTouch>,
@@ -235,6 +246,8 @@ impl App {
             fractional_scales: None,
             input_method: None,
             input_panel: None,
+            data_control: None,
+            clipboard: None,
             screen: Screen { integer_scale: 1, ..Screen::default() },
             touch: None,
             pointer: None,
@@ -272,7 +285,36 @@ impl App {
         Ok(())
     }
 
-    fn now(&self) -> u64 {
+    pub(crate) fn clipboard_mut(&mut self) -> Option<&mut DataControl> {
+        self.clipboard.as_mut()
+    }
+
+    /// The clipboard, once the globals are known.
+    fn start_clipboard(&mut self) {
+        if let (Some(manager), Some(seat)) = (&self.data_control, &self.seat) {
+            self.clipboard = Some(DataControl::new(manager.clone(), seat, &self.qh));
+        } else {
+            eprintln!("tastra: no ext-data-control: no clipboard");
+        }
+    }
+
+    /// What the clipboard and the keyboard have for each other.
+    fn exchange_clipboard(&mut self) {
+        let now = self.now();
+        let Some(clipboard) = &mut self.clipboard else { return };
+        clipboard.service(now);
+        if let Some(content) = clipboard.take_changed() {
+            self.board.clipboard_changed(content, now);
+        }
+        for request in self.board.take_clipboard_requests() {
+            match request {
+                Request::SetText(text) => clipboard.set_text(&text, &self.qh),
+                Request::SetImage(data, mime) => clipboard.set_image(data, &mime, &self.qh),
+            }
+        }
+    }
+
+    pub(crate) fn now(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
 
@@ -491,6 +533,9 @@ impl App {
     fn timeout_ms(&self) -> i32 {
         let now = self.now();
         let mut wake: Option<u64> = self.visibility.deadline_ms();
+        if let Some(at) = self.clipboard.as_ref().and_then(DataControl::deadline) {
+            wake = Some(wake.map_or(at, |old| old.min(at)));
+        }
         if let Some(panel) = &self.panel {
             if let Some(at) = self.board.deadline() {
                 wake = Some(wake.map_or(at, |old| old.min(at)));
@@ -683,6 +728,7 @@ impl Dispatch<WlRegistry, ()> for App {
             "wp_fractional_scale_manager_v1" => app.fractional_scales = Some(registry.bind(name, 1, qh, ())),
             "zwp_input_method_v1" => app.input_method = Some(registry.bind(name, 1, qh, ())),
             "zwp_input_panel_v1" => app.input_panel = Some(registry.bind(name, 1, qh, ())),
+            "ext_data_control_manager_v1" => app.data_control = Some(registry.bind(name, 1, qh, ())),
             _ => {}
         }
     }

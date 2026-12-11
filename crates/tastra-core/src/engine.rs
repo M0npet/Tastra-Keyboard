@@ -1723,6 +1723,16 @@ impl Engine {
         }
     }
 
+    /// Pastes text as it is (the clipboard): the word being typed stays, and
+    /// nothing is known about the text after it, as in the Qt version.
+    pub fn paste(&mut self, text: &str) {
+        self.commit_composition();
+        self.reset_composition();
+        if !text.is_empty() {
+            self.out.push(Op::Commit(text.to_string()));
+        }
+    }
+
     /// The field changed or was reset by the compositor: whatever was held
     /// in the preedit is dropped, nothing is known about the text.
     pub fn reset_composition(&mut self) {

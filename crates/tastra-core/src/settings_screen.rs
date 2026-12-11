@@ -43,6 +43,7 @@ pub enum Item {
     EmojiRow,
     EmojiSuggestions,
     GlideTrail,
+    ClipboardHistory,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,6 +310,9 @@ impl SettingsScreen {
         setting(&mut rows, &mut y, Item::GlideTrail, t.tr("Gesture trail").into(), on_off(t, settings.glide_trail), false);
         setting(&mut rows, &mut y, Item::PanelSlide, t.tr("Slide in and out").into(), on_off(t, settings.panel_slide), false);
 
+        section(&mut rows, &mut y, t.tr("Clipboard"));
+        setting(&mut rows, &mut y, Item::ClipboardHistory, t.tr("Clipboard history").into(), on_off(t, settings.clipboard_history), false);
+
         section(&mut rows, &mut y, t.tr("Dictionary"));
         setting(&mut rows, &mut y, Item::Learning, t.tr("Local learning").into(), on_off(t, settings.learning), false);
         setting(&mut rows, &mut y, Item::ClearLearning, String::new(), Value::Action(t.tr("Clear learned words").into()), false);
@@ -478,6 +482,7 @@ pub fn activate(settings: &mut Settings, model: &Model, item: Item, side: Side) 
         Item::EmojiRow => flip(&mut settings.emoji_row),
         Item::EmojiSuggestions => flip(&mut settings.emoji_suggestions),
         Item::GlideTrail => flip(&mut settings.glide_trail),
+        Item::ClipboardHistory => flip(&mut settings.clipboard_history),
         Item::InterfaceLanguage => settings.ui_language = next(&UI_LANGUAGES, &settings.ui_language).to_string(),
     }
     false

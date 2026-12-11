@@ -5,6 +5,8 @@
 
 pub mod board;
 pub mod capsmode;
+pub mod clipboard;
+pub mod clipboard_panel;
 pub mod emoji;
 pub mod emoji_panel;
 pub mod engine;

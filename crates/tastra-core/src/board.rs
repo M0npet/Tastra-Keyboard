@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use crate::clipboard::{self, Content, History, Request};
+use crate::clipboard_panel::{self, ClipboardPanel};
 use crate::emoji::{self, Catalog};
 use crate::emoji_panel::{self, EmojiPanel};
 use crate::engine::{Engine, GlideCase};
@@ -102,7 +104,20 @@ pub struct Chip {
     pub correction: bool,
     /// "＋ Add “word” to dictionary".
     pub save: bool,
+    /// What was just copied (the first), or a part of it: tap pastes it.
+    pub clipboard: bool,
 }
+
+/// A button of the toolbar in the strip (when it has no words).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tool {
+    /// "clipboard", "emoji" (the Qt version's ids).
+    pub id: &'static str,
+    pub rect: Rect,
+}
+
+/// How long a copy is offered in the strip.
+const FRESH_CLIPBOARD_MS: u64 = 60 * 1000;
 
 #[derive(Default)]
 pub struct Board {
@@ -148,6 +163,17 @@ pub struct Board {
     emoji_search: Option<EmojiSearch>,
     /// A finger on the search bar: on a result, or on the cross (`None`).
     held_search: Option<(i32, Option<usize>)>,
+    pub clipboard: History,
+    clipboard_dirs: Vec<std::path::PathBuf>,
+    clipboard_loaded: bool,
+    /// What the clipboard holds now.
+    clip: Content,
+    /// A text copied just now (and when): the strip offers to paste it.
+    clip_fresh: Option<(String, u64)>,
+    clip_requests: Vec<Request>,
+    clipboard_panel: Option<ClipboardPanel>,
+    tools: Vec<Tool>,
+    held_tool: Option<(i32, usize)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -167,7 +193,9 @@ impl Board {
     /// learns there (`Board::default()` knows the built-in words only).
     pub fn new(paths: Paths) -> Board {
         let emoji = Catalog::load(paths.emoji_test.as_deref(), paths.emoji.clone());
-        let mut board = Board { engine: Engine::with_lexicon(Lexicon::new(paths)), emoji, ..Board::default() };
+        let clipboard_dirs = paths.clipboard_images.clone();
+        let clipboard = History::new(true, &[], clipboard_dirs.clone());
+        let mut board = Board { engine: Engine::with_lexicon(Lexicon::new(paths)), emoji, clipboard, clipboard_dirs, ..Board::default() };
         board.language_changed();
         board
     }
@@ -214,6 +242,9 @@ impl Board {
             if self.emoji_panel.is_some() {
                 self.open_emoji();
             }
+            if self.clipboard_panel.is_some() {
+                self.open_clipboard();
+            }
             if self.emoji_search.is_some() {
                 self.update_search();
             }
@@ -259,6 +290,11 @@ impl Board {
         self.model.symbol_hints = s.symbol_hints;
         self.model.number_row = s.number_row;
         self.model.show_emoji_key = s.show_emoji_key;
+        if !self.clipboard_loaded {
+            self.clipboard = History::new(s.clipboard_history, &s.clipboard_pinned, self.clipboard_dirs.clone());
+            self.clipboard_loaded = true;
+        }
+        self.clipboard.set_enabled(s.clipboard_history);
         self.emoji.set_recent(s.emoji_recent.clone());
         self.model.emoji_row = if s.emoji_row { self.emoji.row() } else { Vec::new() };
         self.model.arrangement = Arrangement::from_setting(&s.layout_mode);
@@ -334,6 +370,8 @@ impl Board {
         let mut screen = SettingsScreen::new(view, back, left, width);
         screen.rebuild(&self.settings, &self.model, self.portrait());
         self.cancel();
+        self.close_emoji();
+        self.close_clipboard();
         self.screen = Some(screen);
         self.redraw_all();
         self.after_engine();
@@ -369,6 +407,7 @@ impl Board {
         self.engine.commit_composition();
         self.cancel();
         self.close_settings();
+        self.close_clipboard();
         self.emoji_search = None;
         self.emoji_panel = Some(panel);
         self.redraw_all();
@@ -658,7 +697,13 @@ impl Board {
         } else if let Some(word) = &self.save_candidate {
             let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
             let text = texts.tr1("＋ Add “%1” to dictionary", word);
-            vec![Chip { text, rect: Rect { x: left, y: 0.0, w: content, h: m.strip_height }, correction: false, save: true }]
+            vec![Chip {
+                text,
+                rect: Rect { x: left, y: 0.0, w: content, h: m.strip_height },
+                correction: false,
+                save: true,
+                clipboard: false,
+            }]
         } else {
             let words = self.strip_words();
             // Gboard: what Space will make of the word stands in the middle.
@@ -668,15 +713,200 @@ impl Board {
                 .enumerate()
                 .map(|(index, text)| {
                     let rect = Rect { x: left + index as f32 * cell, y: 0.0, w: cell, h: m.strip_height };
-                    Chip { correction: !target.is_empty() && text == target, text, rect, save: false }
+                    Chip { correction: !target.is_empty() && text == target, text, rect, save: false, clipboard: false }
                 })
                 .collect()
         };
+        let chips = if chips.is_empty() { self.clipboard_chips(left, content, m.strip_height) } else { chips };
+        // No words: the toolbar.
+        let mut tools = Vec::new();
+        if chips.is_empty() && self.emoji_search.is_none() {
+            let ids = self.settings.toolbar_items.clone().unwrap_or_else(|| vec!["clipboard".into(), "emoji".into()]);
+            let ids: Vec<&'static str> =
+                ids.iter().filter_map(|id| ["clipboard", "emoji"].into_iter().find(|have| *have == id.as_str())).collect();
+            let portrait = m.content_width_ratio == Metrics::PORTRAIT.content_width_ratio;
+            let (w, spacing) = if portrait { (52.0, 18.0) } else { (46.0, 14.0) };
+            let total = ids.len() as f32 * (w + spacing) - spacing;
+            let start = left + (content - total) / 2.0;
+            tools = ids
+                .into_iter()
+                .enumerate()
+                .map(|(at, id)| Tool { id, rect: Rect { x: start + at as f32 * (w + spacing), y: 5.0, w, h: m.strip_height - 10.0 } })
+                .collect();
+        }
+        if tools != self.tools {
+            self.tools = tools;
+            self.chips_dirty = true;
+            self.held_tool = None;
+        }
         if chips != self.chips {
             self.chips = chips;
             self.chips_dirty = true;
             self.held_chip = None;
         }
+    }
+
+    /// Gboard: what was copied in the last minute, and the addresses and
+    /// numbers in it, while nothing is being typed.
+    fn clipboard_chips(&self, left: f32, room: f32, height: f32) -> Vec<Chip> {
+        let Some((text, since)) = &self.clip_fresh else { return Vec::new() };
+        let fresh = self.engine.now.max(0) as u64 <= since + FRESH_CLIPBOARD_MS;
+        if !fresh || self.engine.sensitive() || !self.engine.current_word().is_empty() || self.save_candidate.is_some() {
+            return Vec::new();
+        }
+        let parts = clipboard::parts(text, 3);
+        let gap = 8.0;
+        let whole = room * if parts.is_empty() { 0.6 } else { 0.34 };
+        let part = if parts.is_empty() { 0.0 } else { (room * 0.64 - gap * parts.len() as f32) / parts.len() as f32 };
+        let total = whole + parts.len() as f32 * (part + gap);
+        let mut x = left + (room - total) / 2.0;
+        let mut chips = Vec::new();
+        let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (text, w) in std::iter::once((preview, whole)).chain(parts.into_iter().map(|p| (p, part))) {
+            chips.push(Chip { text, rect: Rect { x, y: 5.0, w, h: height - 10.0 }, correction: false, save: false, clipboard: true });
+            x += w + gap;
+        }
+        chips
+    }
+
+    /// The toolbar's buttons, while the strip has no words.
+    pub fn tools(&self) -> &[Tool] {
+        &self.tools
+    }
+
+    /// The clipboard holds something new (the backend read it).
+    pub fn clipboard_changed(&mut self, content: Content, now: u64) {
+        self.engine.now = now as i64;
+        match &content {
+            Content::Text(text) => {
+                self.clipboard.capture(text, now);
+                let trimmed = text.trim();
+                self.clip_fresh = (!trimmed.is_empty()).then(|| (trimmed.to_string(), now));
+            }
+            Content::Image(data, mime) => {
+                self.clipboard.capture_image(data, mime, now);
+                self.clip_fresh = None;
+            }
+            Content::Secret(_) | Content::Empty => self.clip_fresh = None,
+        }
+        self.clip = content;
+        self.refresh_clipboard_panel();
+        self.update_chips();
+    }
+
+    /// What to do with the clipboard since the last call.
+    pub fn take_clipboard_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.clip_requests)
+    }
+
+    pub fn clipboard_panel(&self) -> Option<&ClipboardPanel> {
+        self.clipboard_panel.as_ref()
+    }
+
+    /// Opens the clipboard panel in place of the keys.
+    pub fn open_clipboard(&mut self) {
+        let (Some(placement), Some((left, width)), Some(back)) = (&self.placement, self.column(), self.gear()) else { return };
+        let m = placement.metrics;
+        let view = Rect { x: 0.0, y: m.strip_height, w: placement.width as f32, h: placement.height as f32 - m.strip_height };
+        let scroll = self.clipboard_panel.as_ref().map_or(0.0, |panel| panel.scroll);
+        let mut panel = ClipboardPanel::new(view, back, left, width, m.key_gap, self.portrait());
+        let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
+        panel.title = texts.tr("Clipboard").into();
+        panel.paste_label = texts.tr("Paste").into();
+        panel.clear_label = texts.tr("Clear history").into();
+        panel.scroll = scroll;
+        self.engine.commit_composition();
+        self.cancel();
+        self.close_settings();
+        self.close_emoji();
+        self.stop_emoji_search();
+        self.clipboard_panel = Some(panel);
+        self.refresh_clipboard_panel();
+        self.redraw_all();
+        self.after_engine();
+    }
+
+    pub fn close_clipboard(&mut self) {
+        if self.clipboard_panel.take().is_some() {
+            self.redraw_all();
+            self.chips_dirty = true;
+        }
+    }
+
+    fn refresh_clipboard_panel(&mut self) {
+        let Some(gap) = self.placement.as_ref().map(|p| p.metrics.key_gap) else { return };
+        let now = self.engine.now.max(0) as u64;
+        let items = self.clipboard.items(now);
+        let entries = items
+            .into_iter()
+            .map(|text| {
+                let pinned = self.clipboard.is_pinned(&text);
+                let image = if clipboard::is_image(&text) { self.clipboard.image_data(&text) } else { None };
+                (text, pinned, image)
+            })
+            .collect();
+        let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
+        let Some(panel) = &mut self.clipboard_panel else { return };
+        panel.set_entries(entries, gap);
+        (panel.current_text, panel.current_image, panel.can_paste) = match &self.clip {
+            Content::Empty => (texts.tr("Clipboard is empty").to_string(), None, false),
+            Content::Text(text) => (text.chars().take(200).collect(), None, !text.is_empty()),
+            Content::Secret(_) => ("\u{2022}".repeat(8), None, true),
+            Content::Image(data, _) => (String::new(), Some(data.clone()), false),
+        };
+        self.redraw_all();
+    }
+
+    fn clipboard_outcome(&mut self, outcome: clipboard_panel::Outcome) {
+        use clipboard_panel::Outcome as O;
+        let now = self.engine.now.max(0) as u64;
+        match outcome {
+            O::Nothing => {}
+            O::Redraw => self.redraw_all(),
+            O::Close => self.close_clipboard(),
+            O::Paste => {
+                if let Content::Text(text) | Content::Secret(text) = &self.clip {
+                    let text = text.clone();
+                    self.engine.paste(&text);
+                    self.after_engine();
+                }
+            }
+            O::Clear => {
+                self.clipboard.clear();
+                self.pins_changed();
+            }
+            O::PasteEntry(text) => {
+                if clipboard::is_image(&text) {
+                    // An input method sends text only: the image goes on the
+                    // clipboard, for the application to paste.
+                    if let Some(data) = self.clipboard.image_data(&text) {
+                        self.clip_requests.push(Request::SetImage(data, clipboard::image_mime(&text).into()));
+                    }
+                } else {
+                    self.engine.paste(&text);
+                    self.after_engine();
+                }
+            }
+            O::Remove(text) => {
+                self.clipboard.remove(&text);
+                self.pins_changed();
+            }
+            O::TogglePin(text) => {
+                let pinned = self.clipboard.is_pinned(&text);
+                self.clipboard.set_pinned(&text, !pinned, now);
+                self.pins_changed();
+            }
+        }
+    }
+
+    /// The pinned items are kept in the settings.
+    fn pins_changed(&mut self) {
+        let pinned = self.clipboard.pinned();
+        if pinned != self.settings.clipboard_pinned {
+            self.settings.clipboard_pinned = pinned;
+            self.settings_changed = true;
+        }
+        self.refresh_clipboard_panel();
     }
 
     /// After anything that may have changed the text or the cursor.
@@ -698,6 +928,15 @@ impl Board {
         if let Some(panel) = &mut self.emoji_panel {
             let outcome = panel.down(pointer, x, y, now);
             return self.panel_outcome(outcome);
+        }
+        if let Some(panel) = &mut self.clipboard_panel {
+            let outcome = panel.down(pointer, x, y, now);
+            return self.clipboard_outcome(outcome);
+        }
+        if let Some(at) = self.tools.iter().position(|tool| tool.rect.distance(x, y) == 0.0) {
+            self.finish();
+            self.held_tool = Some((pointer, at));
+            return;
         }
         let strip = self.placement.as_ref().map_or(0.0, |p| p.metrics.strip_height);
         if let Some(search) = self.emoji_search.as_ref().filter(|_| y < strip) {
@@ -746,6 +985,10 @@ impl Board {
         if let Some(panel) = &mut self.emoji_panel {
             let outcome = panel.moved(pointer, x, y);
             return self.panel_outcome(outcome);
+        }
+        if let Some(panel) = &mut self.clipboard_panel {
+            let outcome = panel.moved(pointer, x, y);
+            return self.clipboard_outcome(outcome);
         }
         if self.held_gear == Some(pointer) && self.gear().is_none_or(|gear| gear.distance(x, y) > 10.0) {
             self.held_gear = None;
@@ -800,6 +1043,17 @@ impl Board {
             let outcome = panel.up(pointer);
             return self.panel_outcome(outcome);
         }
+        if let Some(panel) = &mut self.clipboard_panel {
+            let outcome = panel.up(pointer);
+            return self.clipboard_outcome(outcome);
+        }
+        if let Some((_, at)) = self.held_tool.take_if(|(held, _)| *held == pointer) {
+            return match self.tools.get(at).map(|tool| tool.id) {
+                Some("clipboard") => self.open_clipboard(),
+                Some("emoji") => self.open_emoji(),
+                _ => {}
+            };
+        }
         if let Some((_, result)) = self.held_search.take_if(|(held, _)| *held == pointer) {
             let glyph = result.and_then(|at| self.emoji_search.as_ref()?.results.get(at).map(|(glyph, _)| glyph.clone()));
             match glyph {
@@ -820,6 +1074,13 @@ impl Board {
                 if let Some(word) = self.save_candidate.take() {
                     self.engine.add_user_word(&word);
                 }
+                return self.after_engine();
+            }
+            if chip.clipboard {
+                let whole = held.chip == 0;
+                let text = if whole { self.clip_fresh.take().map(|(text, _)| text).unwrap_or_default() } else { chip.text.clone() };
+                self.clip_fresh = None;
+                self.engine.paste(&text);
                 return self.after_engine();
             }
             let text = chip.text;
@@ -870,6 +1131,10 @@ impl Board {
         if let Some(panel) = &mut self.emoji_panel {
             panel.cancel();
         }
+        if let Some(panel) = &mut self.clipboard_panel {
+            panel.cancel();
+        }
+        self.held_tool = None;
         if let Some(held) = self.held.take() {
             self.mark(held.key);
         }
@@ -998,6 +1263,7 @@ impl Board {
     /// A key's text, or a long-press choice: letters build the word, the
     /// rest ends it.
     fn type_text(&mut self, text: &str) {
+        self.clip_fresh = None;
         if self.type_into_search(text) {
             return self.after_engine();
         }
@@ -1032,6 +1298,7 @@ impl Board {
 
     fn type_key(&mut self, key: usize) {
         let Some(action) = self.action(key) else { return };
+        self.clip_fresh = None; // typing dismisses the paste offer
         match action {
             Action::Text(text) => return self.type_text(&self.model.cased(&text)),
             Action::Space if self.type_into_search(" ") => {}
@@ -1073,6 +1340,10 @@ impl Board {
         if let Some(panel) = &mut self.emoji_panel {
             let outcome = panel.tick(now, long_press, &self.emoji);
             return self.panel_outcome(outcome);
+        }
+        if let Some(panel) = &mut self.clipboard_panel {
+            let outcome = panel.tick(now, long_press);
+            return self.clipboard_outcome(outcome);
         }
         if let Some(held) = self.held_chip.filter(|held| !held.done && now >= held.since + long_press) {
             // Gboard: a long press removes a suggestion (a word, not a sign).
@@ -1129,6 +1400,9 @@ impl Board {
         if let Some(panel) = &self.emoji_panel {
             return panel.deadline(self.long_press_ms());
         }
+        if let Some(panel) = &self.clipboard_panel {
+            return panel.deadline(self.long_press_ms());
+        }
         if let Some(chip) = self.held_chip.filter(|held| !held.done) {
             return Some(chip.since + self.long_press_ms());
         }
@@ -1153,6 +1427,7 @@ impl Board {
         self.engine.now = now as i64;
         self.close_settings();
         self.close_emoji();
+        self.close_clipboard();
         self.stop_emoji_search();
         self.engine.remember_composition_before_deactivation();
         self.new_field();
@@ -1957,5 +2232,98 @@ mod emoji_tests {
         tap(&mut b, enter, 0);
         assert!(b.emoji_search().is_none());
         assert!(b.take_outputs().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    fn board() -> Board {
+        let dir = std::env::temp_dir().join(format!("tastra-board-clip-{}", std::process::id()));
+        let mut board = Board::new(Paths { clipboard_images: vec![dir], ..Paths::default() });
+        board.apply_settings(Settings { ui_language: "en".into(), ..Settings::default() });
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.take_dirty();
+        board
+    }
+
+    fn mid(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn tap(board: &mut Board, at: (f32, f32), now: u64) {
+        board.down(0, at.0, at.1, now);
+        board.up(0, now);
+    }
+
+    fn sent(board: &mut Board) -> String {
+        board.take_outputs().into_iter().filter_map(|op| if let Op::Commit(text) = op { Some(text) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_toolbar_opens_the_clipboard() {
+        let mut b = board();
+        let tools: Vec<_> = b.tools().iter().map(|tool| tool.id).collect();
+        assert_eq!(tools, ["clipboard", "emoji"]);
+        let clip = b.tools()[0].rect;
+        tap(&mut b, mid(clip), 0);
+        let panel = b.clipboard_panel().expect("open");
+        assert_eq!(panel.current_text, "Clipboard is empty");
+        assert!(!panel.can_paste);
+        // Something is copied: it is shown, kept, pasted.
+        b.clipboard_changed(Content::Text("hello world".into()), 10);
+        let panel = b.clipboard_panel().unwrap();
+        assert_eq!(panel.current_text, "hello world");
+        assert_eq!(panel.entries.len(), 1);
+        let paste = panel.paste;
+        tap(&mut b, mid(paste), 20);
+        assert_eq!(sent(&mut b), "hello world");
+        // A long press pins an entry; the pins are in the settings.
+        let entry = b.clipboard_panel().unwrap().entry_rect(0);
+        b.down(0, entry.x + 20.0, entry.y + 10.0, 100);
+        b.tick(500);
+        b.up(0, 600);
+        assert!(b.take_outputs().is_empty(), "a long press pastes nothing");
+        assert_eq!(b.settings().clipboard_pinned, ["hello world"]);
+        assert!(b.take_settings_changed());
+        assert!(b.clipboard_panel().unwrap().entries[0].pinned);
+        // A tap on an entry pastes it; the cross removes it.
+        tap(&mut b, (entry.x + 20.0, entry.y + 10.0), 700);
+        assert_eq!(sent(&mut b), "hello world");
+        let remove = b.clipboard_panel().unwrap().remove_rect(0);
+        tap(&mut b, mid(remove), 800);
+        assert!(b.clipboard_panel().unwrap().entries.is_empty());
+        assert!(b.settings().clipboard_pinned.is_empty());
+        let back = b.clipboard_panel().unwrap().back;
+        tap(&mut b, mid(back), 900);
+        assert!(b.clipboard_panel().is_none());
+    }
+
+    #[test]
+    fn a_fresh_copy_and_its_parts_in_the_strip() {
+        let mut b = board();
+        b.clipboard_changed(Content::Text("Call +49 151 2345 6789 today".into()), 1000);
+        let chips: Vec<_> = b.chips().iter().map(|chip| (chip.text.as_str(), chip.clipboard)).collect();
+        assert_eq!(chips, [("Call +49 151 2345 6789 today", true), ("+49 151 2345 6789", true)]);
+        assert!(b.tools().is_empty());
+        let part = b.chips()[1].rect;
+        tap(&mut b, mid(part), 2000);
+        assert_eq!(sent(&mut b), "+49 151 2345 6789");
+        assert!(b.chips().is_empty(), "offered once");
+        // A secret is pasted from the panel but never kept or offered.
+        b.clipboard_changed(Content::Secret("hunter2".into()), 3000);
+        assert!(b.chips().is_empty());
+        b.open_clipboard();
+        let panel = b.clipboard_panel().unwrap();
+        assert_eq!(panel.current_text, "••••••••");
+        assert_eq!(panel.entries.len(), 1, "only the earlier copy");
+        // An image goes on the clipboard when chosen from the history.
+        let png = std::rc::Rc::new(vec![1u8, 2, 3]);
+        b.clipboard_changed(Content::Image(png.clone(), "image/png".into()), 4000);
+        let entry = b.clipboard_panel().unwrap().entry_rect(0);
+        assert!(b.clipboard_panel().unwrap().entries[0].image.is_some());
+        tap(&mut b, (entry.x + 20.0, entry.y + 10.0), 5000);
+        assert_eq!(b.take_clipboard_requests(), [Request::SetImage(png, "image/png".into())]);
     }
 }

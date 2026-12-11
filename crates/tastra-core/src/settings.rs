@@ -87,6 +87,8 @@ pub struct Settings {
     pub glide: bool,
     pub glide_trail: bool,
     pub clipboard_history: bool,
+    /// Pinned clipboard items (images: their keys).
+    pub clipboard_pinned: Vec<String>,
 
     pub morse_character_timeout: u32,
     pub morse_word_timeout: u32,
@@ -139,6 +141,7 @@ impl Default for Settings {
             glide: true,
             glide_trail: true,
             clipboard_history: true,
+            clipboard_pinned: Vec::new(),
             morse_character_timeout: 800,
             morse_word_timeout: 0,
             morse_key_repeat: false,
@@ -209,6 +212,7 @@ impl Settings {
             ("glideEnabled", Bool(&mut self.glide)),
             ("glideTrail", Bool(&mut self.glide_trail)),
             ("clipboardHistoryEnabled", Bool(&mut self.clipboard_history)),
+            ("clipboardPinned", List(&mut self.clipboard_pinned)),
             ("morseCharacterTimeout", Number(&mut self.morse_character_timeout, 0, 5000)),
             ("morseWordTimeout", Number(&mut self.morse_word_timeout, 0, 5000)),
             ("morseKeyRepeat", Bool(&mut self.morse_key_repeat)),

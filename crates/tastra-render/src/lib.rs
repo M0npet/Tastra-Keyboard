@@ -3,6 +3,7 @@
 //! Draws the keyboard on the CPU, straight into the pixel format Wayland
 //! shared-memory buffers use, so a finished picture is copied, not converted.
 
+mod clipboard;
 mod emoji;
 mod emoji_panel;
 mod font;
@@ -60,8 +61,12 @@ fn paint(color: Rgba) -> Paint<'static> {
     paint
 }
 
+/// Pictures of copied images by (their bytes' address, height in pixels).
+type Thumbnails = std::cell::RefCell<std::collections::HashMap<(usize, u32), Option<std::rc::Rc<tiny_skia::Pixmap>>>>;
+
 pub struct Renderer {
     font: Option<Font>,
+    thumbnails: Thumbnails,
     /// Colour emoji; without it they are drawn from the outline fonts.
     emoji: Option<EmojiFont>,
     theme: Palette,
@@ -70,7 +75,7 @@ pub struct Renderer {
 impl Renderer {
     /// Without a font the keys are drawn without letters.
     pub fn new(font: Option<Font>) -> Self {
-        Renderer { font, emoji: None, theme: Palette::default() }
+        Renderer { font, thumbnails: Thumbnails::default(), emoji: None, theme: Palette::default() }
     }
 
     /// Draws emoji in colour with this font.
@@ -147,6 +152,9 @@ impl Renderer {
         if let Some(panel) = board.emoji_panel() {
             return self.emoji_panel(&mut pixmap, board, panel, scale);
         }
+        if let Some(panel) = board.clipboard_panel() {
+            return self.clipboard_panel(&mut pixmap, board, panel, scale);
+        }
         for (index, key) in placement.keys.iter().enumerate() {
             self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         }
@@ -163,6 +171,8 @@ impl Renderer {
         if let Some(screen) = board.settings_screen() {
             self.settings_header(&mut pixmap, board, screen, scale);
         } else if let Some(panel) = board.emoji_panel() {
+            self.panel_header(&mut pixmap, board, panel.back, &panel.title, scale);
+        } else if let Some(panel) = board.clipboard_panel() {
             self.panel_header(&mut pixmap, board, panel.back, &panel.title, scale);
         } else {
             self.strip(&mut pixmap, board, scale);
@@ -183,8 +193,13 @@ impl Renderer {
         if let Some(gear) = board.gear() {
             self.icon_in(pixmap, gear, Icon::Gear, self.theme.secondary_text, size * 1.3, scale);
         }
-        for chip in board.chips() {
+        self.tools(pixmap, board, scale);
+        for (index, chip) in board.chips().iter().enumerate() {
             let r = chip.rect;
+            if chip.clipboard {
+                self.clipboard_chip(pixmap, chip, index == 0, size, scale);
+                continue;
+            }
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             if chip.save {
                 // "Add to dictionary": a chip of its own, as in the Qt version.
@@ -259,7 +274,7 @@ impl Renderer {
         let right = (((r.x + r.w) * scale).ceil() as u32).min(canvas.width);
         let bottom = (((r.y + r.h) * scale).ceil() as u32).min(canvas.height);
         let area = PixelRect { x, y, w: right - x, h: bottom - y };
-        if board.settings_screen().is_some() || board.emoji_panel().is_some() {
+        if board.settings_screen().is_some() || board.emoji_panel().is_some() || board.clipboard_panel().is_some() {
             return None;
         }
         // The corners outside the rounded key.
