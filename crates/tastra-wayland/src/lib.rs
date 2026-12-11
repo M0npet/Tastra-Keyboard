@@ -7,3 +7,4 @@ mod datacontrol;
 pub mod fakeinput;
 pub mod kwin;
 mod shm;
+mod sound;

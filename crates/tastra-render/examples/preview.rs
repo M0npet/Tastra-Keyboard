@@ -9,7 +9,7 @@
 //! the emoji key and an emoji suggested for "pizza"), `editing` (the text-editing
 //! panel), `image-chip` (a fresh `$CLIP_PNG` in the strip), `toolbar` (every
 //! toolbar button), `morse` (the Morse layout with "•—" keyed),
-//! `word-entry` (adding a word), `settings-dictionary` (the personal dictionary and shortcuts); `typing` shows ••• after the words. Emoji from
+//! `key-preview` ("e" held), `word-entry` (adding a word), `settings-dictionary` (the personal dictionary and shortcuts); `typing` shows ••• after the words. Emoji from
 //! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
 
 use std::time::Instant;
@@ -132,6 +132,10 @@ fn main() {
             for key in [Action::MorseDot, Action::MorseDash] {
                 tap(&mut board, key);
             }
+        }
+        "key-preview" => {
+            let (x, y) = centre(&board, Action::Text("e".into()));
+            board.down(0, x, y, 0);
         }
         "word-entry" => {
             board.start_word_entry();

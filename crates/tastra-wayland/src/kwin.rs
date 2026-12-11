@@ -183,6 +183,8 @@ pub(crate) struct App {
     clipboard: Option<DataControl>,
     /// Shortcuts for the text-editing panel, if the compositor is KWin.
     fake_input: Option<FakeInput>,
+    /// Key sounds, if PulseAudio's library (or PipeWire's) is there.
+    sound: Option<crate::sound::Player>,
     screen: Screen,
 
     touch: Option<WlTouch>,
@@ -232,6 +234,7 @@ impl App {
         let store = Store::system();
         let settings = first_settings(&store, &paths);
         let mut board = Board::new(paths);
+        board.can_play_sound = crate::sound::Player::available();
         board.apply_settings(settings);
         let slide_ms = plasma_duration_ms(&kdeglobals);
         let system_light = system_prefers_light(&kdeglobals);
@@ -252,6 +255,7 @@ impl App {
             data_control: None,
             clipboard: None,
             fake_input: None,
+            sound: None,
             screen: Screen { integer_scale: 1, ..Screen::default() },
             touch: None,
             pointer: None,
@@ -430,21 +434,44 @@ impl App {
         if self.board.take_settings_changed() {
             self.settings_changed();
         }
+        for name in self.board.take_sounds() {
+            let volume = self.board.settings().key_sound_volume;
+            self.sound.get_or_insert_with(crate::sound::Player::new).play(name, volume);
+        }
+        let areas = self.board.take_areas();
         let strip = self.board.take_chips_dirty();
-        match self.board.take_dirty() {
+        let keys = match self.board.take_dirty() {
             Dirty::All => return self.draw_all(),
             Dirty::Resize => {
                 // Another key size: another panel height.
                 self.needs_layout = true;
                 return self.lay_out();
             }
-            Dirty::Keys(keys) => keys.into_iter().for_each(|key| self.draw_key(key)),
-            Dirty::Nothing => {}
-        }
+            Dirty::Keys(keys) => {
+                // Where a key preview was first: the keys drawn next go over it.
+                for area in &areas {
+                    let Some(canvas) = &mut self.canvas else { break };
+                    if let Some(rect) = self.renderer.draw_area(canvas, &self.board, *area, self.scale as f32 / 120.0) {
+                        self.changed(rect);
+                    }
+                }
+                keys.into_iter().for_each(|key| self.draw_key(key));
+                true
+            }
+            Dirty::Nothing => false,
+        };
         // The choices of a held key lie over the strip; everything is drawn
         // again when they close.
         if strip && self.board.popup().is_none() {
             self.draw_strip();
+        }
+        // The pressed key's preview lies over keys and the strip drawn again.
+        if keys || strip {
+            if let Some(canvas) = &mut self.canvas {
+                if let Some(rect) = self.renderer.draw_preview(canvas, &self.board, self.scale as f32 / 120.0) {
+                    self.changed(rect);
+                }
+            }
         }
         let trail = self.board.take_trail();
         if !trail.is_empty() {

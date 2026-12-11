@@ -163,7 +163,95 @@ impl Renderer {
             self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         }
         self.strip(&mut pixmap, board, scale);
+        self.preview(&mut pixmap, board, scale);
         self.popup(&mut pixmap, board, scale);
+    }
+
+    /// Draws a place of the keyboard again (where a key preview was): the
+    /// background, the keys there and the strip if it reaches it. Returns
+    /// the pixels that changed.
+    pub fn draw_area(&self, canvas: &mut Canvas, board: &Board, area: tastra_core::geometry::Rect, scale: f32) -> Option<PixelRect> {
+        let placement = board.placement()?;
+        if board.settings_screen().is_some()
+            || board.emoji_panel().is_some()
+            || board.clipboard_panel().is_some()
+            || board.editing_panel().is_some()
+        {
+            return None;
+        }
+        // Keys are drawn whole on fresh background (their soft edges would
+        // darken drawn twice): the place grows to the keys it touches.
+        let overlaps = |a: tastra_core::geometry::Rect, b: tastra_core::geometry::Rect| {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        };
+        let mut area = area;
+        let mut keys: Vec<usize> = Vec::new();
+        loop {
+            let more: Vec<usize> =
+                (0..placement.keys.len()).filter(|at| !keys.contains(at) && overlaps(placement.keys[*at].rect, area)).collect();
+            if more.is_empty() {
+                break;
+            }
+            for at in more {
+                let r = placement.keys[at].rect;
+                let (right, bottom) = ((area.x + area.w).max(r.x + r.w), (area.y + area.h).max(r.y + r.h));
+                area.x = area.x.min(r.x);
+                area.y = area.y.min(r.y);
+                area.w = right - area.x;
+                area.h = bottom - area.y;
+                keys.push(at);
+            }
+        }
+        let x = ((area.x * scale).floor().max(0.0) as u32).min(canvas.width);
+        let y = ((area.y * scale).floor().max(0.0) as u32).min(canvas.height);
+        let right = (((area.x + area.w) * scale).ceil() as u32).min(canvas.width);
+        let bottom = (((area.y + area.h) * scale).ceil() as u32).min(canvas.height);
+        if right <= x || bottom <= y {
+            return None;
+        }
+        let mut changed = PixelRect { x, y, w: right - x, h: bottom - y };
+        {
+            let mut pixmap = PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height)?;
+            self.background(&mut pixmap, Rect::from_xywh(x as f32, y as f32, changed.w as f32, changed.h as f32)?);
+            for at in keys {
+                self.key(&mut pixmap, board, &placement.keys[at], board.pressed() == Some(at), scale);
+            }
+        }
+        if area.y < placement.metrics.strip_height {
+            if let Some(strip) = self.draw_strip(canvas, board, scale) {
+                changed = changed.union(strip);
+            }
+        }
+        Some(changed)
+    }
+
+    /// Draws the pressed key's preview over what was drawn again under it.
+    /// Returns the pixels that changed.
+    pub fn draw_preview(&self, canvas: &mut Canvas, board: &Board, scale: f32) -> Option<PixelRect> {
+        let (_, r) = board.preview()?;
+        let mut pixmap = PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height)?;
+        self.preview(&mut pixmap, board, scale);
+        let x = ((r.x * scale).floor().max(0.0) as u32).min(canvas.width);
+        let y = ((r.y * scale).floor().max(0.0) as u32).min(canvas.height);
+        let right = (((r.x + r.w) * scale).ceil() as u32).min(canvas.width);
+        let bottom = (((r.y + r.h) * scale).ceil() as u32).min(canvas.height);
+        (right > x && bottom > y).then(|| PixelRect { x, y, w: right - x, h: bottom - y })
+    }
+
+    /// Gboard "Key popups": the pressed key bigger above it (the Qt version's).
+    fn preview(&self, pixmap: &mut PixmapMut, board: &Board, scale: f32) {
+        let (Some((label, r)), Some(placement)) = (board.preview(), board.placement()) else { return };
+        let (theme, metrics) = (&self.theme, &placement.metrics);
+        let to_pixels = Transform::from_scale(scale, scale);
+        if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, 14.0) {
+            pixmap.fill_path(&shape, &paint(theme.special_key.opaque()), FillRule::Winding, to_pixels, None);
+        }
+        if theme.borders {
+            if let Some(border) = ring(r.x, r.y, r.w, r.h, 14.0, 1.0) {
+                pixmap.fill_path(&border, &paint(theme.border), FillRule::EvenOdd, to_pixels, None);
+            }
+        }
+        self.text(pixmap, &label, metrics.font_size + 5.0, (r.x + r.w / 2.0, r.y + r.h / 2.0), theme.text, to_pixels);
     }
 
     /// Redraws the strip of suggestions. Returns the pixels that changed.
@@ -619,5 +707,71 @@ impl Renderer {
         let shift = if centred { x - (bounds.left() + bounds.right()) / 2.0 } else { x - bounds.left() };
         let place = Transform::from_translate(shift, 0.0).post_concat(Transform::from_scale(scale, scale));
         pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, place, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tastra_core::board::Dirty;
+    use tastra_core::geometry::Metrics;
+
+    /// Draws what changed as the backend does (keys, strip, then the preview).
+    fn draw_changes(renderer: &Renderer, canvas: &mut Canvas, board: &mut Board) {
+        let areas = board.take_areas();
+        for area in &areas {
+            renderer.draw_area(canvas, board, *area, 1.5);
+        }
+        let strip = board.take_chips_dirty();
+        let keys = match board.take_dirty() {
+            Dirty::Keys(keys) => {
+                keys.into_iter().for_each(|key| {
+                    renderer.draw_key(canvas, board, key, 1.5);
+                });
+                true
+            }
+            Dirty::Nothing => false,
+            other => panic!("{other:?}"),
+        };
+        if strip {
+            renderer.draw_strip(canvas, board, 1.5);
+        }
+        if keys || strip || !areas.is_empty() {
+            renderer.draw_preview(canvas, board, 1.5);
+        }
+    }
+
+    #[test]
+    fn the_key_preview_is_drawn_and_taken_away_in_place() {
+        let Some(font) = Font::system() else {
+            eprintln!("no font: skipped");
+            return;
+        };
+        let renderer = Renderer::new(Some(font));
+        let mut board = Board::default();
+        board.apply_settings(tastra_core::settings::Settings { auto_capitalization: false, ..Default::default() });
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.new_field();
+        board.take_dirty();
+        board.take_chips_dirty();
+        let height = (board.placement().unwrap().height as f32 * 1.5).ceil() as u32;
+        let (width, full) = ((1707.0_f32 * 1.5).ceil() as u32, |board: &Board| {
+            let mut canvas = Canvas::new((1707.0_f32 * 1.5).ceil() as u32, height);
+            renderer.draw(&mut canvas, board, 1.5);
+            canvas.data
+        });
+        let mut canvas = Canvas::new(width, height);
+        renderer.draw(&mut canvas, &board, 1.5);
+        let before = canvas.data.clone();
+        // "e" in the top row: its preview lies over the strip.
+        let e = board.placement().unwrap().keys.iter().find(|k| k.key.action == Action::Text("e".into())).unwrap().rect;
+        board.down(0, e.x + e.w / 2.0, e.y + e.h / 2.0, 0);
+        assert!(board.preview().is_some_and(|(label, r)| label.to_lowercase() == "e" && r.y < e.y));
+        draw_changes(&renderer, &mut canvas, &mut board);
+        assert!(canvas.data == full(&board), "pressed: as drawn whole");
+        assert!(canvas.data != before);
+        board.up(0, 10);
+        draw_changes(&renderer, &mut canvas, &mut board);
+        assert!(canvas.data == full(&board), "released: as drawn whole");
     }
 }

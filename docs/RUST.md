@@ -155,7 +155,16 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   optional shortcut, typed on the keys in place of the strip (✓ or Enter
   goes on, ✕ adds nothing).
 
-Not yet: a photo behind the keys, voice, sounds, key popups, resize.
+- Key popups: the pressed key bigger above it (Settings → Key popups);
+  where it was is drawn again on release (background, the keys there and
+  the strip), not the whole keyboard.
+- Sound on keypress with its volume (the Qt version's WAV files, built
+  in): PulseAudio's simple API, which PipeWire serves too, loaded with
+  `dlopen` (`libpulse-simple.so.0`, Arch package `libpulse`) on the first
+  sound; a thread writes the samples, the stream closes after 5 quiet
+  seconds. Without the library the settings do not offer it.
+
+Not yet: a photo behind the keys, voice, resize.
 
 ## How it stays light
 

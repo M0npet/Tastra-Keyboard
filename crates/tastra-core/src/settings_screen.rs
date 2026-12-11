@@ -49,6 +49,9 @@ pub enum Item {
     MorseKeyRepeat,
     /// Gboard "add word": the word, then a shortcut, typed on the keys.
     AddWord,
+    KeyPopups,
+    KeySound,
+    KeySoundVolume,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,9 +95,12 @@ pub struct ListChip {
     pub at: usize,
 }
 
-/// What the dictionary section lists.
+/// What the screen shows besides the settings: the dictionary section's
+/// lists, and whether sounds can be played.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lists {
+    /// The backend can play the key sounds.
+    pub can_play_sound: bool,
     /// The personal dictionary.
     pub words: Vec<String>,
     /// "shortcut = expansion".
@@ -293,6 +299,14 @@ impl SettingsScreen {
             false,
         );
         setting(&mut rows, &mut y, Item::EmojiRow, t.tr("Emoji fast-access row").into(), on_off(t, settings.emoji_row), false);
+        if lists.can_play_sound {
+            setting(&mut rows, &mut y, Item::KeySound, t.tr("Sound on keypress").into(), on_off(t, settings.key_sound), false);
+            if settings.key_sound {
+                let volume = Value::Button(t.tr1("%1 %", &settings.key_sound_volume.to_string()));
+                setting(&mut rows, &mut y, Item::KeySoundVolume, t.tr("Volume on keypress").into(), volume, false);
+            }
+        }
+        setting(&mut rows, &mut y, Item::KeyPopups, t.tr("Key popups").into(), on_off(t, settings.key_popups), false);
         setting(
             &mut rows,
             &mut y,
@@ -551,6 +565,13 @@ pub fn activate(settings: &mut Settings, model: &Model, item: Item, side: Side) 
         }
         Item::LanguageKey => flip(&mut settings.show_language_key),
         Item::SymbolHints => flip(&mut settings.symbol_hints),
+        Item::KeyPopups => flip(&mut settings.key_popups),
+        Item::KeySound => flip(&mut settings.key_sound),
+        Item::KeySoundVolume => {
+            const STEPS: [u32; 4] = [15, 35, 60, 100];
+            let at = STEPS.iter().position(|step| *step == settings.key_sound_volume);
+            settings.key_sound_volume = STEPS[at.map_or(1, |at| (at + 1) % STEPS.len())];
+        }
         Item::PanelSlide => flip(&mut settings.panel_slide),
         Item::Theme => settings.theme = next(&THEMES, &settings.theme).to_string(),
         Item::ThemeColor => {
@@ -686,7 +707,11 @@ mod tests {
     fn words_and_shortcuts_are_listed_and_removed_with_a_tap() {
         let settings = Settings { ui_language: "en".into(), ..Settings::default() };
         let mut s = screen(&settings);
-        let lists = Lists { words: (0..30).map(|n| format!("word{n}")).collect(), shortcuts: vec!["omw = on my way".into()] };
+        let lists = Lists {
+            can_play_sound: false,
+            words: (0..30).map(|n| format!("word{n}")).collect(),
+            shortcuts: vec!["omw = on my way".into()],
+        };
         s.rebuild(&settings, &Model::default(), &lists, false);
         let chips: Vec<&ListChip> =
             s.rows.iter().flat_map(|row| if let RowKind::Chips(c) = &row.kind { c.iter().collect() } else { Vec::new() }).collect();

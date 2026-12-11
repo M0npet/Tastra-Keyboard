@@ -275,6 +275,12 @@ pub struct Board {
     word_entry: Option<WordEntry>,
     /// A finger on the word entry's ✓ (true) or ✕.
     held_entry: Option<(i32, bool)>,
+    /// The backend can play the key sounds (the settings offer them).
+    pub can_play_sound: bool,
+    /// Key sounds to play: "click", "delete", "space", "return".
+    sounds: Vec<&'static str>,
+    /// Places a key preview covered: drawn again under it.
+    areas: Vec<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -494,7 +500,7 @@ impl Board {
 
     /// The personal dictionary and the shortcuts, for the settings.
     fn lists(&self) -> Lists {
-        Lists { words: self.engine.lexicon.user_words(), shortcuts: self.shortcuts.list() }
+        Lists { can_play_sound: self.can_play_sound, words: self.engine.lexicon.user_words(), shortcuts: self.shortcuts.list() }
     }
 
     /// The word entry, while a word is being added.
@@ -773,6 +779,13 @@ impl Board {
             Outcome::Redraw => self.dirty = Dirty::All,
             Outcome::Close => self.close_settings(),
             Outcome::Activate(Item::AddWord, _) => self.start_word_entry(),
+            Outcome::Activate(Item::KeySoundVolume, side) => {
+                let mut settings = self.settings.clone();
+                settings_screen::activate(&mut settings, &self.model, Item::KeySoundVolume, side);
+                self.apply_settings(settings);
+                self.settings_changed = true;
+                self.sounds.push("click"); // the new volume is heard
+            }
             Outcome::Remove { shortcut, at } => {
                 let lists = self.lists();
                 if shortcut {
@@ -852,7 +865,50 @@ impl Board {
         }
     }
 
+    /// Key sounds to play since the last call (Gboard "Sound on keypress").
+    pub fn take_sounds(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.sounds)
+    }
+
+    /// The pressed key shown bigger above it (Gboard "Key popups"): its
+    /// label and where.
+    pub fn preview(&self) -> Option<(String, Rect)> {
+        if self.popup.is_some() {
+            return None;
+        }
+        let held = self.held.as_ref().filter(|held| held.glide.is_none() && held.delete_slide.is_none())?;
+        self.preview_of(held.key)
+    }
+
+    fn preview_of(&self, key: usize) -> Option<(String, Rect)> {
+        let placement = self.placement.as_ref()?;
+        let placed = placement.keys.get(key)?;
+        if !self.settings.key_popups || !matches!(placed.key.action, Action::Text(_) | Action::Emoji(_)) || placed.key.label.is_empty() {
+            return None;
+        }
+        // The Qt version's: 82 % of the key, at least 58 wide, above it.
+        let r = placed.rect;
+        let (w, h) = ((r.w * 0.82).max(58.0), placement.metrics.popup_height);
+        Some((placed.key.label.clone(), Rect { x: r.x + r.w / 2.0 - w / 2.0, y: (r.y - h - 7.0).max(2.0), w, h }))
+    }
+
+    /// Places to draw again since the last call: where a key preview was
+    /// (the keys and the strip under it).
+    pub fn take_areas(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.areas)
+    }
+
+    /// A key is drawn again, and what its preview covered.
     fn mark(&mut self, key: usize) {
+        self.mark_key(key);
+        if let Some((_, r)) = self.preview_of(key) {
+            if !self.areas.contains(&r) {
+                self.areas.push(r);
+            }
+        }
+    }
+
+    fn mark_key(&mut self, key: usize) {
         match &mut self.dirty {
             Dirty::All | Dirty::Resize => {}
             Dirty::Keys(keys) => {
@@ -1609,6 +1665,14 @@ impl Board {
         let origin = self.glide_letter(key).map(|_| (key, (x, y)));
         let mut held =
             Held { pointer, key, since: now, repeat: None, done: false, asked: false, at: (x, y), origin, glide: None, delete_slide: None };
+        if self.settings.key_sound && self.can_play_sound {
+            self.sounds.push(match self.action(key) {
+                Some(Action::Backspace) => "delete",
+                Some(Action::Space) => "space",
+                Some(Action::Enter) => "return",
+                _ => "click",
+            });
+        }
         if self.action(key) == Some(Action::Backspace) {
             self.backspace();
             held.repeat = Some((now + self.long_press_ms(), 0));
@@ -3525,5 +3589,48 @@ mod word_entry_tests {
         assert!(b.word_entry().is_none());
         assert!(b.engine.lexicon.user_words().is_empty());
         assert!(b.settings_screen().is_some());
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    fn tap(board: &mut Board, action: Action) {
+        let rect = board.placement().unwrap().keys.iter().find(|placed| placed.key.action == action).unwrap().rect;
+        board.down(0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, 0);
+        board.up(0, 0);
+    }
+
+    #[test]
+    fn key_sounds_and_previews_follow_the_settings() {
+        let mut b = Board::default();
+        b.resize(1707, Metrics::LANDSCAPE);
+        tap(&mut b, Action::Space);
+        assert!(b.take_sounds().is_empty(), "off by default");
+        b.can_play_sound = true;
+        b.apply_settings(Settings { key_sound: true, ..Settings::default() });
+        for action in [Action::Text("a".into()), Action::Space, Action::Backspace, Action::Enter] {
+            tap(&mut b, action);
+        }
+        assert_eq!(b.take_sounds(), ["click", "space", "delete", "return"]);
+        // The preview: letters, not Space; none with the setting off.
+        let a = b.placement().unwrap().keys.iter().position(|k| k.key.action == Action::Text("a".into())).unwrap();
+        let rect = b.placement().unwrap().keys[a].rect;
+        b.down(0, rect.x + 5.0, rect.y + 5.0, 0);
+        let (label, r) = b.preview().unwrap();
+        assert_eq!(label.to_lowercase(), "a");
+        assert!(r.y + r.h <= rect.y && (r.x + r.w / 2.0 - (rect.x + rect.w / 2.0)).abs() < 0.01);
+        b.take_areas();
+        b.up(0, 0);
+        assert!(b.preview().is_none());
+        assert!(b.take_areas().contains(&r), "where it was is drawn again");
+        let space = b.placement().unwrap().keys.iter().find(|k| k.key.action == Action::Space).unwrap().rect;
+        b.down(0, space.x + 5.0, space.y + 5.0, 0);
+        assert!(b.preview().is_none());
+        b.up(0, 0);
+        b.apply_settings(Settings { key_popups: false, ..b.settings().clone() });
+        b.down(0, rect.x + 5.0, rect.y + 5.0, 0);
+        assert!(b.preview().is_none());
     }
 }
