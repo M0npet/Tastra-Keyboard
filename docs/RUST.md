@@ -99,9 +99,18 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   `learned/<lang>.tsv`). The Qt file is only read; after that the two
   versions keep their own settings.
 
-Not yet: the gesture trail, a photo behind the keys, emoji, clipboard,
-editing panel, voice, split and one-handed layouts, number and emoji rows,
-Morse, sounds, interface translations (the settings are in English).
+- The interface in English, German, Russian or Ukrainian (the Qt
+  version's `data/i18n`, built in; "system" follows `LANGUAGE`/`LANG`).
+- The strip as in the Qt version: with a correction, what was typed, the
+  correction in the middle, the best other word; an unknown word first.
+  Taking a typed word the dictionary does not know offers
+  "＋ Add “word” to dictionary"; a long press on a suggestion removes it.
+- The gesture trail (accent colour, 6 px).
+- Split, compact left and right keyboards; the number row (the symbol pages
+  keep the height, with taller keys).
+
+Not yet: a photo behind the keys, emoji (and the emoji row), clipboard,
+editing panel, voice, Morse, sounds, shortcuts.
 
 ## How it stays light
 

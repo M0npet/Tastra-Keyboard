@@ -1602,6 +1602,19 @@ impl Engine {
         self.refresh_suggestions();
     }
 
+    /// Long-press on a suggestion: it is not offered again (Gboard).
+    pub fn forget_word(&mut self, word: &str) {
+        self.lexicon.forget_word(word);
+        self.refresh_suggestions();
+    }
+
+    /// The personal dictionary gets a word ("Add to dictionary").
+    pub fn add_user_word(&mut self, word: &str) -> bool {
+        let added = self.lexicon.add_user_word(word);
+        self.refresh_suggestions();
+        added
+    }
+
     fn refresh_word_suggestions(&mut self) {
         if self.current_word.is_empty() && self.pending_word.is_empty() {
             self.committed_head.clear();

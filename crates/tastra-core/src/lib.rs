@@ -9,6 +9,7 @@ pub mod engine;
 pub mod geometry;
 pub mod glide;
 pub mod hunspell;
+pub mod i18n;
 pub mod lexicon;
 pub mod model;
 pub mod qtsettings;

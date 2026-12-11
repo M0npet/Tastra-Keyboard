@@ -12,8 +12,9 @@ use crate::engine::{Engine, GlideCase};
 pub use crate::engine::{Key, Op};
 use crate::geometry::{Metrics, Placement, Rect};
 use crate::glide::Point;
+use crate::i18n::{self, Texts};
 use crate::lexicon::{Lexicon, Paths};
-use crate::model::{Action, Model, Shift, LANGUAGES};
+use crate::model::{Action, Arrangement, Model, Shift, LANGUAGES};
 use crate::settings::Settings;
 use crate::settings_screen::{self, Outcome, SettingsScreen};
 
@@ -77,6 +78,8 @@ pub struct Chip {
     pub rect: Rect,
     /// What Space would put in place of the typed word.
     pub correction: bool,
+    /// "＋ Add “word” to dictionary".
+    pub save: bool,
 }
 
 #[derive(Default)]
@@ -89,8 +92,11 @@ pub struct Board {
     dirty: Dirty,
     chips: Vec<Chip>,
     chips_dirty: bool,
-    /// A finger on a chip: the pointer and the chip.
-    held_chip: Option<(i32, usize)>,
+    /// A finger on a chip.
+    held_chip: Option<HeldChip>,
+    /// A word kept as typed that the dictionary does not know: the strip
+    /// offers to add it until the next key.
+    save_candidate: Option<String>,
     /// Shift is on because a sentence starts, not because it was pressed.
     auto_shift: bool,
     /// Where in its key the letter about to be typed was touched.
@@ -109,7 +115,21 @@ pub struct Board {
     screen: Option<SettingsScreen>,
     /// A finger on the gear that opens the settings.
     held_gear: Option<i32>,
+    /// Pieces of the gesture trail not drawn yet.
+    trail: Vec<TrailSegment>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct HeldChip {
+    pointer: i32,
+    chip: usize,
+    since: u64,
+    /// The long press removed the suggestion: the release chooses nothing.
+    done: bool,
+}
+
+/// A piece of the gesture trail: from, to (logical pixels).
+pub type TrailSegment = ((f32, f32), (f32, f32));
 
 impl Board {
     /// A keyboard that reads its words from these places and keeps what it
@@ -198,6 +218,8 @@ impl Board {
         }
         self.model.show_language_key = s.show_language_key;
         self.model.symbol_hints = s.symbol_hints;
+        self.model.number_row = s.number_row;
+        self.model.arrangement = Arrangement::from_setting(&s.layout_mode);
 
         let engine = &mut self.engine;
         engine.suggestions_enabled = s.suggestions;
@@ -329,6 +351,11 @@ impl Board {
         self.engine.take_ops()
     }
 
+    /// New pieces of the gesture trail, to be drawn over the keys.
+    pub fn take_trail(&mut self) -> Vec<TrailSegment> {
+        std::mem::take(&mut self.trail)
+    }
+
     /// The strip changed since the last call (and not everything with it).
     pub fn take_chips_dirty(&mut self) -> bool {
         std::mem::take(&mut self.chips_dirty)
@@ -361,8 +388,15 @@ impl Board {
     /// The model changed what the keys show.
     fn relayout(&mut self) {
         if let Some(old) = &self.placement {
-            self.placement = Some(Placement::new(&self.model.layout(), old.width, old.metrics));
-            self.redraw_all();
+            let new = Placement::new(&self.model.layout(), old.width, old.metrics);
+            let taller = new.height != old.height;
+            self.placement = Some(new);
+            if taller {
+                // The number row came or went: the backend lays out anew.
+                self.dirty = Dirty::Resize;
+            } else {
+                self.redraw_all();
+            }
         }
     }
 
@@ -370,33 +404,68 @@ impl Board {
         self.placement.as_ref()?.keys.get(key).map(|placed| placed.key.action.clone())
     }
 
+    /// The words for the strip, in the Qt version's order: with a
+    /// correction, what was typed (kept on tap), the correction in the
+    /// middle, the best other word; a word the dictionary does not know
+    /// comes first; the phrase takes the last place.
+    fn strip_words(&self) -> Vec<String> {
+        let engine = &self.engine;
+        let target = engine.autocorrect_target();
+        let typed = engine.current_word();
+        let mut list: Vec<String> = engine.suggestions().to_vec();
+        let unknown = !engine.sensitive() && typed.chars().count() >= 2 && !engine.current_word_known();
+        if !target.is_empty() {
+            let mut ordered = vec![typed.to_string(), target.to_string()];
+            for word in list {
+                if ordered.len() >= 3 {
+                    break;
+                }
+                if !ordered.contains(&word) {
+                    ordered.push(word);
+                }
+            }
+            list = ordered;
+        } else if unknown {
+            list.retain(|word| word != typed);
+            list.insert(0, typed.to_string());
+            list.truncate(3);
+        }
+        let phrase = engine.phrase_suggestion();
+        if !phrase.is_empty() && !list.iter().any(|word| word == phrase) {
+            list.truncate(2);
+            list.push(phrase.to_string());
+        }
+        list.truncate(3);
+        list
+    }
+
     /// The strip shows what the engine offers now.
     fn update_chips(&mut self) {
         let Some(placement) = &self.placement else { return };
-        let engine = &self.engine;
-        let target = engine.autocorrect_target();
-        let mut words = engine.suggestions().iter().map(String::as_str).filter(|word| *word != target);
-        // Gboard: what Space will make of the word stands in the middle.
-        let mut cells: Vec<Option<&str>> =
-            if target.is_empty() { words.take(3).map(Some).collect() } else { vec![words.next(), Some(target), words.next()] };
-        if !engine.phrase_suggestion().is_empty() {
-            cells.push(Some(engine.phrase_suggestion()));
-        }
+        let target = self.engine.autocorrect_target().to_string();
         let m = &placement.metrics;
         let content = (placement.width as f32 * m.content_width_ratio).min(m.max_content_width);
         // The gear takes the strip's left end.
         let gear = m.strip_height * 1.1;
         let left = (placement.width as f32 - content) / 2.0 + gear;
         let content = content - gear;
-        let cell = content / cells.len().max(3) as f32;
-        let chips: Vec<Chip> = cells
-            .iter()
-            .enumerate()
-            .filter_map(|(index, text)| {
-                let rect = Rect { x: left + index as f32 * cell, y: 0.0, w: cell, h: m.strip_height };
-                text.map(|text| Chip { text: text.to_string(), rect, correction: text == target })
-            })
-            .collect();
+        let chips: Vec<Chip> = if let Some(word) = &self.save_candidate {
+            let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
+            let text = texts.tr1("＋ Add “%1” to dictionary", word);
+            vec![Chip { text, rect: Rect { x: left, y: 0.0, w: content, h: m.strip_height }, correction: false, save: true }]
+        } else {
+            let words = self.strip_words();
+            // Gboard: what Space will make of the word stands in the middle.
+            let cell = content / words.len().max(3) as f32;
+            words
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let rect = Rect { x: left + index as f32 * cell, y: 0.0, w: cell, h: m.strip_height };
+                    Chip { correction: !target.is_empty() && text == target, text, rect, save: false }
+                })
+                .collect()
+        };
         if chips != self.chips {
             self.chips = chips;
             self.chips_dirty = true;
@@ -429,8 +498,12 @@ impl Board {
         // now, as when typing fast with two thumbs.
         self.finish();
         if let Some(chip) = self.chip_at(x, y) {
-            self.held_chip = Some((pointer, chip));
+            self.held_chip = Some(HeldChip { pointer, chip, since: now, done: false });
             return;
+        }
+        // Any key ends the offer to add the word.
+        if self.save_candidate.take().is_some() {
+            self.update_chips();
         }
         let Some(key) = self.placement.as_ref().and_then(|p| p.hit(x, y)) else { return };
         let origin = self.glide_letter(key).map(|_| (key, (x, y)));
@@ -454,9 +527,9 @@ impl Board {
         if self.held_gear == Some(pointer) && self.gear().is_none_or(|gear| gear.distance(x, y) > 10.0) {
             self.held_gear = None;
         }
-        if let Some((_, chip)) = self.held_chip.filter(|(held, _)| *held == pointer) {
+        if let Some(held) = self.held_chip.filter(|held| held.pointer == pointer) {
             // Sliding off a chip takes the tap back.
-            if self.chip_at(x, y) != Some(chip) {
+            if self.chip_at(x, y) != Some(held.chip) {
                 self.held_chip = None;
             }
             return;
@@ -503,12 +576,31 @@ impl Board {
         if self.held_gear.take_if(|held| *held == pointer).is_some() {
             return self.open_settings();
         }
-        if let Some((_, chip)) = self.held_chip.take_if(|(held, _)| *held == pointer) {
-            let text = self.chips[chip].text.clone();
+        if let Some(held) = self.held_chip.take_if(|held| held.pointer == pointer) {
+            if held.done {
+                return;
+            }
+            let chip = self.chips[held.chip].clone();
+            if chip.save {
+                if let Some(word) = self.save_candidate.take() {
+                    self.engine.add_user_word(&word);
+                }
+                return self.after_engine();
+            }
+            let text = chip.text;
+            // A word kept as typed that the dictionary does not know: it
+            // can be added.
+            let keep_unknown = text == self.engine.current_word()
+                && !self.engine.sensitive()
+                && text.chars().count() >= 2
+                && !self.engine.current_word_known();
             // A word read in another layout ("ghbdtn" -> "привет"): typing
             // goes on in the language that was meant.
             let switch_to = self.engine.layout_suggestion().filter(|(word, _)| *word == text).map(|(_, language)| language.to_string());
             self.engine.choose_suggestion(&text);
+            if keep_unknown {
+                self.save_candidate = Some(text.clone());
+            }
             if let Some(position) = switch_to.and_then(|code| self.model.languages().iter().position(|language| language.code == code)) {
                 self.engine.commit_composition(); // the held space stays
                 self.model.set_current_language(position);
@@ -524,6 +616,10 @@ impl Board {
 
     /// The touch was taken away (a gesture of the compositor): nothing is typed.
     pub fn cancel(&mut self) {
+        if self.held.as_ref().is_some_and(|held| held.glide.is_some()) {
+            self.trail.clear();
+            self.redraw_all();
+        }
         self.held_chip = None;
         self.held_gear = None;
         if let Some(screen) = &mut self.screen {
@@ -546,6 +642,11 @@ impl Board {
             self.redraw_all();
             self.type_text(&popup.choices[popup.selected]);
         } else if let (Some(path), Some((start_key, start))) = (&held.glide, held.origin) {
+            // The trail goes with the finger.
+            self.trail.clear();
+            if self.settings.glide_trail {
+                self.redraw_all();
+            }
             self.end_glide(path, start_key, start);
         } else if !held.done {
             self.touch = self.touch_offset(held.key, held.at);
@@ -597,7 +698,11 @@ impl Board {
     }
 
     fn glide_on(&mut self, over: Option<usize>, x: f32, y: f32) {
+        let trail = self.settings.glide_trail;
         if let Some(path) = self.held.as_mut().and_then(|held| held.glide.as_mut()).filter(|path| path.len() < GLIDE_POINTS) {
+            if let (Some(last), true) = (path.last(), trail) {
+                self.trail.push(((last.0 as f32, last.1 as f32), (x, y)));
+            }
             path.push((f64::from(x), f64::from(y)));
         }
         if let Some(letter) = over.and_then(|key| self.glide_letter(key)) {
@@ -694,6 +799,21 @@ impl Board {
     pub fn tick(&mut self, now: u64) {
         self.engine.now = now as i64;
         let long_press = self.long_press_ms();
+        if let Some(held) = self.held_chip.filter(|held| !held.done && now >= held.since + long_press) {
+            // Gboard: a long press removes a suggestion (a word, not a sign).
+            let chip = self.chips[held.chip].clone();
+            if !chip.save && chip.text.chars().next().is_some_and(char::is_alphabetic) {
+                if chip.text == self.engine.phrase_suggestion() {
+                    self.engine.forget_phrase(&chip.text);
+                } else {
+                    self.engine.forget_word(&chip.text);
+                }
+                self.after_engine();
+            }
+            // The release chooses nothing (the chips may have changed).
+            self.held_chip = Some(HeldChip { done: true, ..held });
+            return;
+        }
         let Some(held) = &mut self.held else { return };
         if let Some((at, count)) = held.repeat {
             if now >= at {
@@ -729,6 +849,9 @@ impl Board {
 
     /// When `tick` has work next, if a key is held.
     pub fn deadline(&self) -> Option<u64> {
+        if let Some(chip) = self.held_chip.filter(|held| !held.done) {
+            return Some(chip.since + self.long_press_ms());
+        }
         let held = self.held.as_ref()?;
         match held.repeat {
             Some((at, _)) => Some(at),
@@ -1085,8 +1208,9 @@ mod typing_tests {
         // The first letter of an empty paragraph is committed, the rest composed.
         assert_eq!(b.take_outputs(), [commit("T"), preedit("e"), preedit("eh")]);
         let chips: Vec<&str> = b.chips().iter().map(|chip| chip.text.as_str()).collect();
-        assert_eq!(chips, ["The"], "what Space will make of it");
-        assert!(b.chips()[0].correction);
+        // As in the Qt version: what was typed, then the correction in the middle.
+        assert_eq!(chips, ["Teh", "The"], "what Space will make of it");
+        assert!(b.chips()[1].correction && !b.chips()[0].correction);
         assert!(b.take_chips_dirty());
         type_keys(&mut b, " ", &mut now);
         assert_eq!(b.take_outputs(), [preedit("he ")], "corrected, still revertible");
@@ -1323,5 +1447,65 @@ mod settings_tests {
         assert!(b.take_settings_changed());
         assert_eq!(b.settings().language, b.model.language().code);
         assert_ne!(b.settings().language, "en");
+    }
+
+    #[test]
+    fn the_gesture_trail_follows_the_finger() {
+        let mut b = board();
+        let (h, e, l) = (letter(&b, "h"), letter(&b, "e"), letter(&b, "l"));
+        b.down(0, h.0, h.1, 0);
+        b.moved(0, e.0, e.1, 50);
+        b.moved(0, l.0, l.1, 100);
+        let trail = b.take_trail();
+        assert!(!trail.is_empty());
+        assert_eq!(trail.last().unwrap().1, l);
+        b.take_dirty();
+        b.up(0, 150);
+        assert_eq!(b.take_dirty(), Dirty::All, "the trail is wiped");
+        assert!(b.take_trail().is_empty());
+
+        let settings = Settings { glide_trail: false, ..Settings::default() };
+        b.apply_settings(settings);
+        b.down(0, h.0, h.1, 1000);
+        b.moved(0, e.0, e.1, 1050);
+        b.moved(0, l.0, l.1, 1100);
+        assert!(b.take_trail().is_empty());
+        b.up(0, 1150);
+    }
+
+    #[test]
+    fn an_unknown_word_kept_can_be_added_and_a_suggestion_removed() {
+        let mut b = board();
+        b.new_field();
+        b.set_surrounding("", 0, 0, 0);
+        for c in "qzx".chars() {
+            let at = letter(&b, &c.to_string());
+            tap(&mut b, at, 0);
+        }
+        b.take_outputs();
+        let typed = b.chips().iter().find(|chip| chip.text.to_lowercase() == "qzx").expect("the typed word is offered").clone();
+        tap(&mut b, (typed.rect.x + 5.0, typed.rect.y + 5.0), 10);
+        let save = b.chips()[0].clone();
+        assert!(save.save && save.text.to_lowercase().contains("qzx"), "{save:?}");
+        tap(&mut b, (save.rect.x + 5.0, save.rect.y + 5.0), 20);
+        assert!(b.engine.lexicon.has_word("qzx"));
+        assert!(b.chips().iter().all(|chip| !chip.save));
+
+        // A long press on a suggestion removes it; the release types nothing.
+        let mut b = board();
+        b.new_field();
+        b.set_surrounding("", 0, 0, 0);
+        for c in "th".chars() {
+            let at = letter(&b, &c.to_string());
+            tap(&mut b, at, 0);
+        }
+        b.take_outputs();
+        let chip = b.chips().iter().find(|chip| chip.text.to_lowercase() == "the").expect("\"the\" offered").clone();
+        b.down(0, chip.rect.x + 5.0, chip.rect.y + 5.0, 100);
+        assert_eq!(b.deadline(), Some(400));
+        b.tick(400);
+        b.up(0, 450);
+        assert!(b.take_outputs().is_empty());
+        assert!(b.chips().iter().all(|other| other.text.to_lowercase() != "the"), "{:?}", b.chips());
     }
 }

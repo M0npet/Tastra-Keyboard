@@ -155,6 +155,15 @@ impl Renderer {
         for chip in board.chips() {
             let r = chip.rect;
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            if chip.save {
+                // "Add to dictionary": a chip of its own, as in the Qt version.
+                let (w, h) = (r.w.min(640.0), r.h - 12.0);
+                if let Some(shape) = rounded_rect(r.x, r.y + 6.0, w, h, h / 2.0) {
+                    pixmap.fill_path(&shape, &paint(self.theme.selected), FillRule::Winding, to_pixels, None);
+                }
+                self.text_at(pixmap, &chip.text, size, r.x + w / 2.0, cy, w - 24.0, true, self.theme.text, scale);
+                continue;
+            }
             let ink = if chip.correction { self.theme.accent } else { self.theme.text };
             if let Some(mut outline) = font.text(&chip.text, size, cx, cy) {
                 // A long phrase is drawn smaller, so that it stays in its cell.
@@ -173,6 +182,38 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Draws pieces of the gesture trail over the keys (the Qt version's:
+    /// the accent colour, 6 pixels, at 75 % over a key). Returns the pixels
+    /// that changed.
+    pub fn draw_trail(&self, canvas: &mut Canvas, segments: &[tastra_core::board::TrailSegment], scale: f32) -> Option<PixelRect> {
+        let mut pixmap = PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height)?;
+        let mut p = PathBuilder::new();
+        let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (from, to) in segments {
+            p.move_to(from.0, from.1);
+            p.line_to(to.0, to.1);
+            left = left.min(from.0).min(to.0);
+            right = right.max(from.0).max(to.0);
+            top = top.min(from.1).min(to.1);
+            bottom = bottom.max(from.1).max(to.1);
+        }
+        let path = p.finish()?;
+        // Pieces drawn one after another overlap at their ends: an opaque
+        // colour mixed as 75 % over a key avoids darker dots there.
+        let a = self.theme.accent;
+        let k = self.theme.key;
+        let mix = |a: u8, b: u8| ((u16::from(a) * 3 + u16::from(b)) / 4) as u8;
+        let ink = Rgba(mix(a.0, k.0), mix(a.1, k.1), mix(a.2, k.2), 255);
+        let stroke = Stroke { width: 6.0, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        pixmap.stroke_path(&path, &paint(ink), &stroke, Transform::from_scale(scale, scale), None);
+        let pad = 4.0;
+        let x = ((left - pad) * scale).floor().max(0.0) as u32;
+        let y = ((top - pad) * scale).floor().max(0.0) as u32;
+        let r = (((right + pad) * scale).ceil() as u32).min(canvas.width);
+        let b = (((bottom + pad) * scale).ceil() as u32).min(canvas.height);
+        (r > x && b > y).then(|| PixelRect { x, y, w: r - x, h: b - y })
     }
 
     /// Redraws one key. Returns the pixels that changed.

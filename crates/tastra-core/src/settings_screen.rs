@@ -6,8 +6,9 @@
 //! on are listed; the others are kept in the file untouched.
 
 use crate::geometry::Rect;
+use crate::i18n::{self, Texts, UI_LANGUAGES};
 use crate::model::{Language, Model};
-use crate::settings::{Settings, LONG_PRESS_STEPS, THEMES, THEME_COLORS, THEME_GRADIENTS};
+use crate::settings::{Settings, LAYOUT_MODES, LONG_PRESS_STEPS, THEMES, THEME_COLORS, THEME_GRADIENTS};
 
 /// What a row of the list changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +36,9 @@ pub enum Item {
     Learning,
     ClearLearning,
     Composition,
+    InterfaceLanguage,
+    NumberRow,
+    KeyboardLayout,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +61,8 @@ pub enum Value {
     Swatch(Option<String>, String),
     /// Two colours of a gradient, with a text when there is none.
     Gradient(Option<(String, String)>, String),
+    /// A button as wide as the row, with this text (the row has no label).
+    Action(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +90,8 @@ struct Drag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsScreen {
+    /// "Settings" in the interface language.
+    pub title: String,
     pub rows: Vec<Row>,
     /// How far the list is scrolled.
     pub scroll: f32,
@@ -120,14 +128,25 @@ pub enum Side {
 /// A finger that moves more than this is scrolling, not tapping.
 const SLOP: f32 = 10.0;
 
-fn on_off(on: bool) -> Value {
-    Value::Button(if on { "On" } else { "Off" }.into())
+fn on_off(t: &Texts, on: bool) -> Value {
+    Value::Button(t.tr(if on { "On" } else { "Off" }).into())
 }
 
 impl SettingsScreen {
     /// `view`: the list's area; `left`, `width`: the column of the keys.
     pub fn new(view: Rect, back: Rect, left: f32, width: f32) -> SettingsScreen {
-        SettingsScreen { rows: Vec::new(), scroll: 0.0, view, back, left, width, content_height: 0.0, drag: None, back_held: None }
+        SettingsScreen {
+            title: "Settings".into(),
+            rows: Vec::new(),
+            scroll: 0.0,
+            view,
+            back,
+            left,
+            width,
+            content_height: 0.0,
+            drag: None,
+            back_held: None,
+        }
     }
 
     /// The rows for these settings, kept where they are scrolled to.
@@ -136,6 +155,8 @@ impl SettingsScreen {
         let section_h = if portrait { 46.0 } else { 42.0 };
         let button_w = if portrait { 170.0 } else { 150.0 };
         let button_h = row_h - 12.0;
+        let t = Texts::new(i18n::resolve(&settings.ui_language));
+        let t = &t;
         let mut rows: Vec<Row> = Vec::new();
         let mut y = 4.0;
         let section = |rows: &mut Vec<Row>, y: &mut f32, title: &str| {
@@ -151,18 +172,22 @@ impl SettingsScreen {
             *y += section_h;
         };
         let right = self.left + self.width - 8.0;
+        let left = self.left;
         let setting = |rows: &mut Vec<Row>, y: &mut f32, item: Item, label: String, value: Value, dimmed: bool| {
-            let button = Rect { x: right - button_w, y: *y + (row_h - button_h) / 2.0, w: button_w, h: button_h };
+            let button = match value {
+                Value::Action(_) => Rect { x: left + 16.0, y: *y + (row_h - button_h) / 2.0, w: right - left - 16.0, h: button_h },
+                _ => Rect { x: right - button_w, y: *y + (row_h - button_h) / 2.0, w: button_w, h: button_h },
+            };
             rows.push(Row { kind: RowKind::Setting(item), label, value, y: *y, h: row_h, button: Some(button), dimmed });
             *y += row_h;
         };
 
-        section(&mut rows, &mut y, "Languages");
+        section(&mut rows, &mut y, t.tr("Languages"));
         let enabled = settings.languages();
         for language in crate::model::LANGUAGES.iter() {
             let on = enabled.contains(&language.code);
             let last = on && enabled.len() == 1;
-            setting(&mut rows, &mut y, Item::Language(language.code), language.label.into(), on_off(on), last);
+            setting(&mut rows, &mut y, Item::Language(language.code), language.label.into(), on_off(t, on), last);
         }
         let current = model.language();
         let variants = Model::variants_of(current.code);
@@ -172,79 +197,119 @@ impl SettingsScreen {
             &mut rows,
             &mut y,
             Item::LetterLayout,
-            format!("Letter layout ({})", current.label),
+            t.tr1("Letter layout (%1)", current.label),
             Value::Button(name.into()),
             variants.len() < 2,
         );
 
-        section(&mut rows, &mut y, "Preferences");
-        setting(&mut rows, &mut y, Item::LanguageKey, "Show language switch key".into(), on_off(settings.show_language_key), false);
-        setting(&mut rows, &mut y, Item::SymbolHints, "Long-press symbols (key hints)".into(), on_off(settings.symbol_hints), false);
+        let shown = i18n::language_name(t.code());
+        let interface = if settings.ui_language == "system" { t.tr1("System (%1)", shown) } else { shown.to_string() };
+        setting(&mut rows, &mut y, Item::InterfaceLanguage, t.tr("Interface language").into(), Value::Button(interface), false);
+
+        section(&mut rows, &mut y, t.tr("Preferences"));
+        setting(
+            &mut rows,
+            &mut y,
+            Item::LanguageKey,
+            t.tr("Show language switch key").into(),
+            on_off(t, settings.show_language_key),
+            false,
+        );
+        setting(
+            &mut rows,
+            &mut y,
+            Item::SymbolHints,
+            t.tr("Long-press symbols (key hints)").into(),
+            on_off(t, settings.symbol_hints),
+            false,
+        );
         setting(
             &mut rows,
             &mut y,
             Item::LongPressDelay,
-            "Long-press delay".into(),
-            Value::Button(format!("{} ms", settings.long_press_delay)),
+            t.tr("Long-press delay").into(),
+            Value::Button(t.tr1("%1 ms", &settings.long_press_delay.to_string())),
             false,
         );
         setting(
             &mut rows,
             &mut y,
             Item::KeySize,
-            "Key size".into(),
+            t.tr("Key size").into(),
             Value::Stepper(format!("{} %", (settings.key_scale * 100.0).round())),
             false,
         );
-        setting(&mut rows, &mut y, Item::PanelSlide, "Slide in and out".into(), on_off(settings.panel_slide), false);
-
-        section(&mut rows, &mut y, "Theme");
-        let theme = match settings.theme.as_str() {
-            "light" => "Light",
-            "dark" => "Dark",
-            "amoled" => "AMOLED",
-            _ => "System",
+        setting(&mut rows, &mut y, Item::NumberRow, t.tr("Number row").into(), on_off(t, settings.number_row), false);
+        let arrangement = match settings.layout_mode.as_str() {
+            "split" => t.tr("Split"),
+            "left" => t.tr("Compact left"),
+            "right" => t.tr("Compact right"),
+            _ => t.tr("Full width"),
         };
-        setting(&mut rows, &mut y, Item::Theme, "Theme".into(), Value::Button(theme.into()), false);
+        setting(&mut rows, &mut y, Item::KeyboardLayout, t.tr("Keyboard layout").into(), Value::Button(arrangement.into()), false);
+        setting(&mut rows, &mut y, Item::PanelSlide, t.tr("Slide in and out").into(), on_off(t, settings.panel_slide), false);
+
+        section(&mut rows, &mut y, t.tr("Theme"));
+        let theme = match settings.theme.as_str() {
+            "light" => t.tr("Light"),
+            "dark" => t.tr("Dark"),
+            "amoled" => "AMOLED",
+            _ => t.tr("System"),
+        };
+        setting(&mut rows, &mut y, Item::Theme, t.tr("Theme").into(), Value::Button(theme.into()), false);
         let color = (!settings.theme_color.is_empty()).then(|| settings.theme_color.clone());
-        setting(&mut rows, &mut y, Item::ThemeColor, "Colour".into(), Value::Swatch(color, "None".into()), false);
+        setting(&mut rows, &mut y, Item::ThemeColor, t.tr("Colour").into(), Value::Swatch(color, t.tr("None").into()), false);
         let gradient = THEME_GRADIENTS
             .iter()
             .find(|(name, _, _)| *name == settings.theme_gradient)
             .map(|(_, top, bottom)| (top.to_string(), bottom.to_string()));
-        setting(&mut rows, &mut y, Item::ThemeGradient, "Gradient".into(), Value::Gradient(gradient, "None".into()), false);
-        setting(&mut rows, &mut y, Item::KeyBorders, "Key borders".into(), on_off(settings.key_borders), false);
+        setting(&mut rows, &mut y, Item::ThemeGradient, t.tr("Gradients").into(), Value::Gradient(gradient, t.tr("None").into()), false);
+        setting(&mut rows, &mut y, Item::KeyBorders, t.tr("Key borders").into(), on_off(t, settings.key_borders), false);
 
-        section(&mut rows, &mut y, "Text correction");
-        setting(&mut rows, &mut y, Item::Suggestions, "Suggestions".into(), on_off(settings.suggestions), false);
-        setting(&mut rows, &mut y, Item::NextWord, "Next-word suggestions".into(), on_off(settings.next_word_suggestions), false);
-        setting(&mut rows, &mut y, Item::Phrases, "Phrase suggestions".into(), on_off(settings.phrase_suggestions), false);
-        setting(&mut rows, &mut y, Item::BlockOffensive, "Block offensive words".into(), on_off(settings.block_offensive), false);
-        setting(&mut rows, &mut y, Item::Autocorrect, "Autocorrect".into(), on_off(settings.autocorrect), false);
-        setting(&mut rows, &mut y, Item::AutoCapitalization, "Auto-capitalization".into(), on_off(settings.auto_capitalization), false);
-        setting(&mut rows, &mut y, Item::DoubleSpacePeriod, "Double-space period".into(), on_off(settings.double_space_period), false);
+        section(&mut rows, &mut y, t.tr("Text correction"));
+        setting(&mut rows, &mut y, Item::Suggestions, t.tr("Suggestions").into(), on_off(t, settings.suggestions), false);
+        setting(&mut rows, &mut y, Item::NextWord, t.tr("Next-word suggestions").into(), on_off(t, settings.next_word_suggestions), false);
+        setting(&mut rows, &mut y, Item::Phrases, t.tr("Phrase suggestions").into(), on_off(t, settings.phrase_suggestions), false);
+        setting(&mut rows, &mut y, Item::BlockOffensive, t.tr("Block offensive words").into(), on_off(t, settings.block_offensive), false);
+        setting(&mut rows, &mut y, Item::Autocorrect, t.tr("Autocorrect").into(), on_off(t, settings.autocorrect), false);
+        setting(
+            &mut rows,
+            &mut y,
+            Item::AutoCapitalization,
+            t.tr("Auto-capitalization").into(),
+            on_off(t, settings.auto_capitalization),
+            false,
+        );
+        setting(
+            &mut rows,
+            &mut y,
+            Item::DoubleSpacePeriod,
+            t.tr("Double-space period").into(),
+            on_off(t, settings.double_space_period),
+            false,
+        );
         setting(
             &mut rows,
             &mut y,
             Item::AutoSpace,
-            "Auto-space after punctuation".into(),
-            on_off(settings.auto_space_after_punctuation),
+            t.tr("Auto-space after punctuation").into(),
+            on_off(t, settings.auto_space_after_punctuation),
             false,
         );
 
-        section(&mut rows, &mut y, "Glide typing");
-        setting(&mut rows, &mut y, Item::Glide, "Glide typing".into(), on_off(settings.glide), false);
+        section(&mut rows, &mut y, t.tr("Glide typing"));
+        setting(&mut rows, &mut y, Item::Glide, t.tr("Glide typing engine").into(), on_off(t, settings.glide), false);
 
-        section(&mut rows, &mut y, "Dictionary");
-        setting(&mut rows, &mut y, Item::Learning, "Local learning".into(), on_off(settings.learning), false);
-        setting(&mut rows, &mut y, Item::ClearLearning, "Learned words".into(), Value::Button("Clear".into()), false);
+        section(&mut rows, &mut y, t.tr("Dictionary"));
+        setting(&mut rows, &mut y, Item::Learning, t.tr("Local learning").into(), on_off(t, settings.learning), false);
+        setting(&mut rows, &mut y, Item::ClearLearning, String::new(), Value::Action(t.tr("Clear learned words").into()), false);
 
-        section(&mut rows, &mut y, "Advanced");
-        setting(&mut rows, &mut y, Item::Composition, "Underline word while typing".into(), on_off(settings.composition), false);
+        section(&mut rows, &mut y, t.tr("Advanced"));
+        setting(&mut rows, &mut y, Item::Composition, t.tr("Underline word while typing").into(), on_off(t, settings.composition), false);
 
         rows.push(Row {
             kind: RowKind::Footer,
-            label: format!("Tastra {} · GPL-3.0-or-later · works offline", env!("CARGO_PKG_VERSION")),
+            label: t.tr1("Tastra %1 · GPL-3.0-or-later · works offline", env!("CARGO_PKG_VERSION")),
             value: Value::None,
             y,
             h: section_h * 1.4,
@@ -253,6 +318,7 @@ impl SettingsScreen {
         });
         y += section_h * 1.4;
         self.rows = rows;
+        self.title = t.tr("Settings").into();
         self.content_height = y;
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
     }
@@ -397,6 +463,9 @@ pub fn activate(settings: &mut Settings, model: &Model, item: Item, side: Side) 
         Item::Learning => flip(&mut settings.learning),
         Item::ClearLearning => return true,
         Item::Composition => flip(&mut settings.composition),
+        Item::NumberRow => flip(&mut settings.number_row),
+        Item::KeyboardLayout => settings.layout_mode = next(&LAYOUT_MODES, &settings.layout_mode).to_string(),
+        Item::InterfaceLanguage => settings.ui_language = next(&UI_LANGUAGES, &settings.ui_language).to_string(),
     }
     false
 }
@@ -437,7 +506,7 @@ mod tests {
 
     #[test]
     fn toggles_cycles_and_steps() {
-        let mut settings = Settings::default();
+        let mut settings = Settings { ui_language: "en".into(), ..Settings::default() };
         let mut s = screen(&settings);
         tap(&mut s, Item::Autocorrect, &mut settings);
         assert!(!settings.autocorrect);

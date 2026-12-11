@@ -216,7 +216,7 @@ impl Stream<'_> {
         if length == u32::MAX {
             return Some(String::new());
         }
-        let units: Vec<u16> = self.take(length as usize)?.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = self.take(length as usize)?.as_chunks::<2>().0.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
         Some(String::from_utf16_lossy(&units))
     }
 

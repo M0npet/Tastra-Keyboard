@@ -30,9 +30,37 @@ pub struct Key {
     pub hint: Option<String>,
 }
 
+/// How the keys sit on the panel (Gboard's one-handed and split modes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arrangement {
+    #[default]
+    Full,
+    /// Two halves apart for the thumbs; the space bar spans the gap.
+    Split,
+    /// A narrower keyboard at one side, for one hand.
+    Left,
+    Right,
+}
+
+impl Arrangement {
+    pub fn from_setting(mode: &str) -> Arrangement {
+        match mode {
+            "split" => Arrangement::Split,
+            "left" => Arrangement::Left,
+            "right" => Arrangement::Right,
+            _ => Arrangement::Full,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     pub rows: Vec<Vec<Key>>,
+    pub arrangement: Arrangement,
+    /// The panel is as high as this many rows: with the number row on, the
+    /// symbol pages keep the height of the letters (taller keys), so the
+    /// panel's edge never moves under a finger.
+    pub height_rows: usize,
 }
 
 impl Layout {
@@ -166,6 +194,9 @@ pub struct Model {
     pub show_language_key: bool,
     /// Letters show their long-press symbol in the corner (settings).
     pub symbol_hints: bool,
+    /// A row of digits above the letters (settings).
+    pub number_row: bool,
+    pub arrangement: Arrangement,
 }
 
 impl Default for Model {
@@ -179,6 +210,8 @@ impl Default for Model {
             symbols: None,
             show_language_key: true,
             symbol_hints: true,
+            number_row: false,
+            arrangement: Arrangement::Full,
         }
     }
 }
@@ -449,7 +482,12 @@ impl Model {
         bottom.push(key(Action::Space, columns - if globe { 6.0 } else { 5.0 }, self.language().label));
         bottom.push(period);
         bottom.push(key(Action::Enter, 1.5, ""));
-        Layout { rows: vec![first, second, third_row, bottom] }
+        let mut rows = vec![first, second, third_row, bottom];
+        if self.number_row && self.symbols.is_none() {
+            rows.insert(0, "1234567890".chars().map(|c| text_key(c.to_string(), false)).collect());
+        }
+        let height_rows = if self.number_row { 5 } else { 4 };
+        Layout { rows, arrangement: self.arrangement, height_rows }
     }
 }
 

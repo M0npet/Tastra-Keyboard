@@ -62,7 +62,7 @@ impl Renderer {
         let size = placement.metrics.font_size * 0.78;
         self.icon_in(pixmap, screen.back, Icon::Back, self.theme.text, size * 1.2, scale);
         let x = screen.back.x + screen.back.w + 4.0;
-        self.text_at(pixmap, "Settings", size, x, screen.back.y + screen.back.h / 2.0, screen.width, false, self.theme.text, scale);
+        self.text_at(pixmap, &screen.title, size, x, screen.back.y + screen.back.h / 2.0, screen.width, false, self.theme.text, scale);
     }
 
     fn value(&self, pixmap: &mut PixmapMut, value: &Value, b: tastra_core::geometry::Rect, ink: Rgba, font_size: f32, scale: f32) {
@@ -78,7 +78,7 @@ impl Renderer {
         };
         match value {
             Value::None => {}
-            Value::Button(text) => {
+            Value::Button(text) | Value::Action(text) => {
                 button(pixmap);
                 self.text_at(pixmap, text, size, cx, cy, b.w - 12.0, true, ink, scale);
             }

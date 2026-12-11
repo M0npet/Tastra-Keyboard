@@ -2,7 +2,7 @@
 
 //! Where the keys are. Logical pixels, origin at the panel's top left.
 
-use crate::model::{Key, Layout};
+use crate::model::{Action, Arrangement, Key, Layout};
 
 /// Sizes of the Qt version (`keyboardlayoutmetrics.cpp`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,6 +11,8 @@ pub struct Metrics {
     pub max_content_width: f32,
     pub key_height: f32,
     pub key_gap: f32,
+    /// Room between a one-handed keyboard and the screen's edge.
+    pub outer_margin: f32,
     /// The strip above the keys (suggestions; room for long-press choices).
     pub strip_height: f32,
     pub top_padding: f32,
@@ -27,6 +29,7 @@ impl Metrics {
         max_content_width: 980.0,
         key_height: 70.0,
         key_gap: 7.0,
+        outer_margin: 12.0,
         strip_height: 54.0,
         top_padding: 12.0,
         bottom_padding: 14.0,
@@ -39,6 +42,7 @@ impl Metrics {
         max_content_width: 1380.0,
         key_height: 58.0,
         key_gap: 7.0,
+        outer_margin: 18.0,
         strip_height: 48.0,
         top_padding: 10.0,
         bottom_padding: 12.0,
@@ -102,11 +106,23 @@ pub struct Placement {
 impl Placement {
     pub fn new(layout: &Layout, width: u32, metrics: Metrics) -> Self {
         let m = metrics;
-        let rows = layout.rows.len() as f32;
+        let rows = layout.rows.len().max(1) as f32;
+        // The height of `height_rows` rows, shared by the rows there are.
+        let slots = (layout.height_rows as f32).max(rows);
+        let keys_height = slots * m.key_height + (slots - 1.0) * m.key_gap;
+        let key_height = (keys_height - (rows - 1.0) * m.key_gap) / rows;
         let top = m.strip_height + m.top_padding;
-        let height = top + rows * m.key_height + (rows - 1.0).max(0.0) * m.key_gap + m.bottom_padding;
-        let content = (width as f32 * m.content_width_ratio).min(m.max_content_width);
-        let left = (width as f32 - content) / 2.0;
+        let height = top + keys_height + m.bottom_padding;
+        let full = (width as f32 * m.content_width_ratio).min(m.max_content_width);
+        // As the Qt version's Main.qml: one-handed is 62 % wide at a side,
+        // split takes 28 % of the panel out of the middle.
+        let gap = if layout.arrangement == Arrangement::Split { width as f32 * 0.28 } else { 0.0 };
+        let (content, left) = match layout.arrangement {
+            Arrangement::Full => (full, (width as f32 - full) / 2.0),
+            Arrangement::Split => (full - gap, (width as f32 - full) / 2.0),
+            Arrangement::Left => (full * 0.62, m.outer_margin),
+            Arrangement::Right => (full * 0.62, width as f32 - full * 0.62 - m.outer_margin),
+        };
         // One letter key plus its gap; rows narrower than the widest are centred.
         let unit = (content + m.key_gap) / layout.columns().max(1.0);
 
@@ -114,10 +130,23 @@ impl Placement {
         for (index, row) in layout.rows.iter().enumerate() {
             let row_units: f32 = row.iter().map(|k| k.weight).sum();
             let mut x = left + (content + m.key_gap - row_units * unit) / 2.0;
-            let y = top + index as f32 * (m.key_height + m.key_gap);
+            let y = top + index as f32 * (key_height + m.key_gap);
+            let mid = left + content / 2.0;
             for key in row {
                 let w = key.weight * unit - m.key_gap;
-                keys.push(PlacedKey { key: key.clone(), rect: Rect { x, y, w, h: m.key_height } });
+                let mut rect = Rect { x, y, w, h: key_height };
+                if gap > 0.0 {
+                    if key.action == Action::Space {
+                        // The space bar spans the gap, for both thumbs.
+                        rect.x -= gap / 2.0;
+                        rect.w += gap;
+                    } else if rect.x + rect.w / 2.0 <= mid + 0.5 {
+                        rect.x -= gap / 2.0;
+                    } else {
+                        rect.x += gap / 2.0;
+                    }
+                }
+                keys.push(PlacedKey { key: key.clone(), rect });
                 x += key.weight * unit;
             }
         }
@@ -127,7 +156,7 @@ impl Placement {
     /// The key a touch at this point means: the nearest one, so the gaps
     /// between keys and the panel's edges are not dead.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        let reach = self.metrics.key_height / 2.0;
+        let reach = self.keys.first().map_or(self.metrics.key_height, |key| key.rect.h) / 2.0;
         self.keys
             .iter()
             .map(|key| key.rect.distance(x, y))
@@ -181,5 +210,35 @@ mod tests {
         assert_eq!(p.hit(q.x + 5.0, 2.0), None);
         // Far to the side of the keys: nothing.
         assert_eq!(p.hit(0.0, q.y + 100.0), None);
+    }
+
+    #[test]
+    fn split_one_handed_and_the_number_row() {
+        let mut model = crate::model::Model::default();
+        model.arrangement = Arrangement::Split;
+        let p = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE);
+        let mid = 1707.0 / 2.0;
+        let space = p.keys.iter().find(|k| k.key.action == Action::Space).unwrap().rect;
+        assert!(space.x < mid && space.x + space.w > mid, "the space bar spans the middle");
+        let t = p.keys[4].rect;
+        let y = p.keys[5].rect;
+        assert!(y.x - (t.x + t.w) > 1707.0 * 0.28, "t and y are apart: {t:?} {y:?}");
+
+        model.arrangement = Arrangement::Right;
+        let p = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE);
+        let last = p.keys[9].rect;
+        assert!((last.x + last.w - (1707.0 - 18.0)).abs() < 0.01);
+        assert!((p.keys[0].rect.x - (1707.0 - 18.0 - 1380.0 * 0.62)).abs() < 0.01, "at the right edge");
+
+        model.arrangement = Arrangement::Full;
+        let plain = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE).height;
+        model.number_row = true;
+        let numbers = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE);
+        assert_eq!(numbers.keys[0].key.label, "1");
+        assert_eq!(numbers.height, plain + 58 + 7);
+        model.toggle_symbols();
+        let symbols = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE);
+        assert_eq!(symbols.height, numbers.height, "the same height on the symbol page");
+        assert!(symbols.keys[0].rect.h > 58.0);
     }
 }

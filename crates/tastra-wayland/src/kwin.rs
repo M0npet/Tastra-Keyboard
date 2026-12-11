@@ -390,6 +390,13 @@ impl App {
         if strip && self.board.popup().is_none() {
             self.draw_strip();
         }
+        let trail = self.board.take_trail();
+        if !trail.is_empty() {
+            let Some(canvas) = &mut self.canvas else { return };
+            if let Some(rect) = self.renderer.draw_trail(canvas, &trail, self.scale as f32 / 120.0) {
+                self.changed(rect);
+            }
+        }
     }
 
     /// The user changed a setting on the keyboard: kept, and the colours
