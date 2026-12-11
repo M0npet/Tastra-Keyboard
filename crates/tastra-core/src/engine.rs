@@ -28,7 +28,120 @@ const NEVER: i64 = i64::MIN / 2;
 pub enum Key {
     Backspace,
     Return,
+    /// Deletes the character after the cursor.
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
 }
+
+impl Key {
+    /// The X11 keysym (`zwp_input_method_context_v1.keysym`).
+    pub fn keysym(self) -> u32 {
+        match self {
+            Key::Backspace => 0xff08,
+            Key::Return => 0xff0d,
+            Key::Delete => 0xffff,
+            Key::Home => 0xff50,
+            Key::Left => 0xff51,
+            Key::Up => 0xff52,
+            Key::Right => 0xff53,
+            Key::Down => 0xff54,
+            Key::End => 0xff57,
+        }
+    }
+}
+
+/// A key of a shortcut (the text-editing panel's Ctrl+C, Shift+Left, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChordKey {
+    A,
+    C,
+    V,
+    X,
+    Z,
+    Backspace,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+impl ChordKey {
+    /// The keysym; the compositor finds it in the user's layout, so Ctrl+Z
+    /// is Undo with QWERTZ and AZERTY too.
+    pub fn keysym(self) -> u32 {
+        match self {
+            ChordKey::A => 0x61,
+            ChordKey::C => 0x63,
+            ChordKey::V => 0x76,
+            ChordKey::X => 0x78,
+            ChordKey::Z => 0x7a,
+            ChordKey::Backspace => 0xff08,
+            ChordKey::Home => 0xff50,
+            ChordKey::Left => 0xff51,
+            ChordKey::Up => 0xff52,
+            ChordKey::Right => 0xff53,
+            ChordKey::Down => 0xff54,
+            ChordKey::End => 0xff57,
+        }
+    }
+
+    /// The evdev code (linux/input-event-codes.h), for compositors that
+    /// take key codes only (US positions).
+    pub fn evdev(self) -> u32 {
+        match self {
+            ChordKey::A => 30,
+            ChordKey::C => 46,
+            ChordKey::V => 47,
+            ChordKey::X => 45,
+            ChordKey::Z => 44,
+            ChordKey::Backspace => 14,
+            ChordKey::Home => 102,
+            ChordKey::Up => 103,
+            ChordKey::Left => 105,
+            ChordKey::Right => 106,
+            ChordKey::End => 107,
+            ChordKey::Down => 108,
+        }
+    }
+}
+
+/// A key pressed with Ctrl and/or Shift held, sent as a real key press
+/// (KWin's fake input): an input method's keysyms carry no modifiers that
+/// applications honour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub key: ChordKey,
+}
+
+impl Chord {
+    pub const fn ctrl(key: ChordKey) -> Chord {
+        Chord { ctrl: true, shift: false, key }
+    }
+    pub const fn shift(key: ChordKey) -> Chord {
+        Chord { ctrl: false, shift: true, key }
+    }
+    pub const fn ctrl_shift(key: ChordKey) -> Chord {
+        Chord { ctrl: true, shift: true, key }
+    }
+    pub const fn plain(key: ChordKey) -> Chord {
+        Chord { ctrl: false, shift: false, key }
+    }
+}
+
+/// Keysyms and evdev codes of the modifiers.
+pub const KEYSYM_CONTROL_L: u32 = 0xffe3;
+pub const KEYSYM_SHIFT_L: u32 = 0xffe1;
+pub const EVDEV_LEFTCTRL: u32 = 29;
+pub const EVDEV_LEFTSHIFT: u32 = 42;
 
 /// A request to the application, in the order the backend must send them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +157,8 @@ pub enum Op {
         after: usize,
     },
     Key(Key),
+    /// A shortcut through the compositor's fake keyboard.
+    Chord(Chord),
 }
 
 fn len(text: &str) -> usize {
@@ -1731,6 +1846,21 @@ impl Engine {
         if !text.is_empty() {
             self.out.push(Op::Commit(text.to_string()));
         }
+    }
+
+    /// A key of the text-editing panel (arrows, Delete): the word being
+    /// typed is committed first, and nothing is known of the text after.
+    pub fn edit_key(&mut self, key: Key) {
+        self.commit_composition();
+        self.reset_composition();
+        self.out.push(Op::Key(key));
+    }
+
+    /// A shortcut (Ctrl+C, Shift+Left, …), after the word being typed.
+    pub fn chord(&mut self, chord: Chord) {
+        self.commit_composition();
+        self.reset_composition();
+        self.out.push(Op::Chord(chord));
     }
 
     /// The field changed or was reset by the compositor: whatever was held

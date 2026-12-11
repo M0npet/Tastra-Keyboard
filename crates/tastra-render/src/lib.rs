@@ -4,6 +4,7 @@
 //! shared-memory buffers use, so a finished picture is copied, not converted.
 
 mod clipboard;
+mod editing;
 mod emoji;
 mod emoji_panel;
 mod font;
@@ -155,6 +156,9 @@ impl Renderer {
         if let Some(panel) = board.clipboard_panel() {
             return self.clipboard_panel(&mut pixmap, board, panel, scale);
         }
+        if let Some(panel) = board.editing_panel() {
+            return self.editing_panel(&mut pixmap, board, panel, scale);
+        }
         for (index, key) in placement.keys.iter().enumerate() {
             self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         }
@@ -173,6 +177,8 @@ impl Renderer {
         } else if let Some(panel) = board.emoji_panel() {
             self.panel_header(&mut pixmap, board, panel.back, &panel.title, scale);
         } else if let Some(panel) = board.clipboard_panel() {
+            self.panel_header(&mut pixmap, board, panel.back, &panel.title, scale);
+        } else if let Some(panel) = board.editing_panel() {
             self.panel_header(&mut pixmap, board, panel.back, &panel.title, scale);
         } else {
             self.strip(&mut pixmap, board, scale);
@@ -274,7 +280,11 @@ impl Renderer {
         let right = (((r.x + r.w) * scale).ceil() as u32).min(canvas.width);
         let bottom = (((r.y + r.h) * scale).ceil() as u32).min(canvas.height);
         let area = PixelRect { x, y, w: right - x, h: bottom - y };
-        if board.settings_screen().is_some() || board.emoji_panel().is_some() || board.clipboard_panel().is_some() {
+        if board.settings_screen().is_some()
+            || board.emoji_panel().is_some()
+            || board.clipboard_panel().is_some()
+            || board.editing_panel().is_some()
+        {
             return None;
         }
         // The corners outside the rounded key.

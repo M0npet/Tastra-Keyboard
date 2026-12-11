@@ -7,13 +7,15 @@
 //! board touches and the clock and takes what to send and what to redraw.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::clipboard::{self, Content, History, Request};
 use crate::clipboard_panel::{self, ClipboardPanel};
+use crate::editing_panel::{self, Abilities, Button, EditingPanel};
 use crate::emoji::{self, Catalog};
 use crate::emoji_panel::{self, EmojiPanel};
+pub use crate::engine::{Chord, ChordKey, Key, Op};
 use crate::engine::{Engine, GlideCase};
-pub use crate::engine::{Key, Op};
 use crate::geometry::{Metrics, Placement, Rect};
 use crate::glide::Point;
 use crate::i18n::{self, Texts};
@@ -106,18 +108,43 @@ pub struct Chip {
     pub save: bool,
     /// What was just copied (the first), or a part of it: tap pastes it.
     pub clipboard: bool,
+    /// An image copied just now (the chip pastes it with Ctrl+V).
+    pub image: Option<Rc<Vec<u8>>>,
 }
 
 /// A button of the toolbar in the strip (when it has no words).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
-    /// "clipboard", "emoji" (the Qt version's ids).
+    /// "clipboard", "emoji", "text-editing", "settings", "one-handed" (the
+    /// Qt version's ids); "more" (•••) shows the toolbar in place of the
+    /// words, "less" (‹) brings the words back.
     pub id: &'static str,
     pub rect: Rect,
 }
 
 /// How long a copy is offered in the strip.
 const FRESH_CLIPBOARD_MS: u64 = 60 * 1000;
+
+/// The toolbar's buttons this version has, in the Qt version's order.
+const TOOLS: [&str; 5] = ["clipboard", "emoji", "text-editing", "settings", "one-handed"];
+/// The toolbar without a choice in the settings (the gear opens the
+/// settings already).
+const DEFAULT_TOOLS: [&str; 3] = ["clipboard", "emoji", "text-editing"];
+
+/// What the field and the compositor let the keyboard do beyond typing.
+#[derive(Clone, Debug, Default)]
+struct FieldState {
+    /// A password or PIN: no copying, no undo.
+    secure: bool,
+    /// A terminal: Ctrl+C would interrupt its program.
+    terminal: bool,
+    /// The field reports its text (and so its selection).
+    surrounding_known: bool,
+    /// The text selected in the field.
+    selected: String,
+    /// The arrows extend the selection (Shift).
+    select_mode: bool,
+}
 
 #[derive(Default)]
 pub struct Board {
@@ -174,6 +201,16 @@ pub struct Board {
     clipboard_panel: Option<ClipboardPanel>,
     tools: Vec<Tool>,
     held_tool: Option<(i32, usize)>,
+    /// The toolbar shown in place of the words (•••).
+    toolbar_expanded: bool,
+    /// Shortcuts reach applications (the compositor's fake keyboard).
+    chords: bool,
+    field: FieldState,
+    editing_panel: Option<EditingPanel>,
+    /// An image copied just now (its key, when): the strip offers it.
+    fresh_image: Option<(String, u64)>,
+    /// The image the keyboard itself put on the clipboard last.
+    pasted_image: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -372,6 +409,7 @@ impl Board {
         self.cancel();
         self.close_emoji();
         self.close_clipboard();
+        self.close_editing();
         self.screen = Some(screen);
         self.redraw_all();
         self.after_engine();
@@ -408,6 +446,7 @@ impl Board {
         self.cancel();
         self.close_settings();
         self.close_clipboard();
+        self.close_editing();
         self.emoji_search = None;
         self.emoji_panel = Some(panel);
         self.redraw_all();
@@ -692,6 +731,9 @@ impl Board {
         let gear = m.strip_height * 1.1;
         let left = (placement.width as f32 - content) / 2.0 + gear;
         let content = content - gear;
+        let portrait = m.content_width_ratio == Metrics::PORTRAIT.content_width_ratio;
+        let (tool_w, spacing) = if portrait { (52.0, 18.0) } else { (46.0, 14.0) };
+        let more_w = tool_w + 8.0;
         let chips: Vec<Chip> = if self.emoji_search.is_some() {
             Vec::new()
         } else if let Some(word) = &self.save_candidate {
@@ -703,35 +745,49 @@ impl Board {
                 correction: false,
                 save: true,
                 clipboard: false,
+                image: None,
             }]
+        } else if self.toolbar_expanded {
+            Vec::new()
         } else {
             let words = self.strip_words();
-            // Gboard: what Space will make of the word stands in the middle.
+            // Gboard: what Space will make of the word stands in the middle;
+            // ••• at the right shows the toolbar.
+            let content = if words.is_empty() { content } else { content - more_w };
             let cell = content / words.len().max(3) as f32;
             words
                 .into_iter()
                 .enumerate()
                 .map(|(index, text)| {
                     let rect = Rect { x: left + index as f32 * cell, y: 0.0, w: cell, h: m.strip_height };
-                    Chip { correction: !target.is_empty() && text == target, text, rect, save: false, clipboard: false }
+                    Chip { correction: !target.is_empty() && text == target, text, rect, save: false, clipboard: false, image: None }
                 })
                 .collect()
         };
-        let chips = if chips.is_empty() { self.clipboard_chips(left, content, m.strip_height) } else { chips };
-        // No words: the toolbar.
+        let chips = if chips.is_empty() && !self.toolbar_expanded { self.clipboard_chips(left, content, m.strip_height) } else { chips };
+        let words = chips.iter().any(|chip| !chip.clipboard && !chip.save);
         let mut tools = Vec::new();
-        if chips.is_empty() && self.emoji_search.is_none() {
-            let ids = self.settings.toolbar_items.clone().unwrap_or_else(|| vec!["clipboard".into(), "emoji".into()]);
-            let ids: Vec<&'static str> =
-                ids.iter().filter_map(|id| ["clipboard", "emoji"].into_iter().find(|have| *have == id.as_str())).collect();
-            let portrait = m.content_width_ratio == Metrics::PORTRAIT.content_width_ratio;
-            let (w, spacing) = if portrait { (52.0, 18.0) } else { (46.0, 14.0) };
-            let total = ids.len() as f32 * (w + spacing) - spacing;
+        if words {
+            let rect = Rect { x: left + content - more_w, y: 5.0, w: more_w, h: m.strip_height - 10.0 };
+            tools.push(Tool { id: "more", rect });
+        } else if chips.is_empty() && self.emoji_search.is_none() {
+            // No words: the toolbar (‹ first when it stands in for words).
+            let mut ids: Vec<&'static str> = match &self.settings.toolbar_items {
+                Some(ids) => ids.iter().filter_map(|id| TOOLS.into_iter().find(|have| *have == id.as_str())).collect(),
+                None => DEFAULT_TOOLS.to_vec(),
+            };
+            if self.toolbar_expanded && !self.strip_words().is_empty() {
+                ids.insert(0, "less");
+            }
+            let total = ids.len() as f32 * (tool_w + spacing) - spacing;
             let start = left + (content - total) / 2.0;
             tools = ids
                 .into_iter()
                 .enumerate()
-                .map(|(at, id)| Tool { id, rect: Rect { x: start + at as f32 * (w + spacing), y: 5.0, w, h: m.strip_height - 10.0 } })
+                .map(|(at, id)| Tool {
+                    id,
+                    rect: Rect { x: start + at as f32 * (tool_w + spacing), y: 5.0, w: tool_w, h: m.strip_height - 10.0 },
+                })
                 .collect();
         }
         if tools != self.tools {
@@ -749,6 +805,9 @@ impl Board {
     /// Gboard: what was copied in the last minute, and the addresses and
     /// numbers in it, while nothing is being typed.
     fn clipboard_chips(&self, left: f32, room: f32, height: f32) -> Vec<Chip> {
+        if let Some(chip) = self.image_chip(left, room, height) {
+            return vec![chip];
+        }
         let Some((text, since)) = &self.clip_fresh else { return Vec::new() };
         let fresh = self.engine.now.max(0) as u64 <= since + FRESH_CLIPBOARD_MS;
         if !fresh || self.engine.sensitive() || !self.engine.current_word().is_empty() || self.save_candidate.is_some() {
@@ -763,13 +822,41 @@ impl Board {
         let mut chips = Vec::new();
         let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         for (text, w) in std::iter::once((preview, whole)).chain(parts.into_iter().map(|p| (p, part))) {
-            chips.push(Chip { text, rect: Rect { x, y: 5.0, w, h: height - 10.0 }, correction: false, save: false, clipboard: true });
+            chips.push(Chip {
+                text,
+                rect: Rect { x, y: 5.0, w, h: height - 10.0 },
+                correction: false,
+                save: false,
+                clipboard: true,
+                image: None,
+            });
             x += w + gap;
         }
         chips
     }
 
-    /// The toolbar's buttons, while the strip has no words.
+    /// Gboard: an image copied in the last minute, pasted with Ctrl+V
+    /// (only where shortcuts reach the application).
+    fn image_chip(&self, left: f32, room: f32, height: f32) -> Option<Chip> {
+        let (key, since) = self.fresh_image.as_ref()?;
+        let fresh = self.engine.now.max(0) as u64 <= since + FRESH_CLIPBOARD_MS;
+        if !fresh || !self.chords || self.field.secure || !self.engine.current_word().is_empty() || self.save_candidate.is_some() {
+            return None;
+        }
+        let Content::Image(data, _) = &self.clip else { return None };
+        let w = (room * 0.34).min(220.0);
+        Some(Chip {
+            text: key.clone(),
+            rect: Rect { x: left + (room - w) / 2.0, y: 5.0, w, h: height - 10.0 },
+            correction: false,
+            save: false,
+            clipboard: true,
+            image: Some(data.clone()),
+        })
+    }
+
+    /// The toolbar's buttons, while the strip has no words (and ••• while
+    /// it has).
     pub fn tools(&self) -> &[Tool] {
         &self.tools
     }
@@ -789,8 +876,17 @@ impl Board {
             }
             Content::Secret(_) | Content::Empty => self.clip_fresh = None,
         }
+        self.fresh_image = match &content {
+            // Not the one the keyboard just put there itself.
+            Content::Image(data, mime) => {
+                let key = clipboard::image_key(data, mime);
+                (self.pasted_image.as_ref() != Some(&key)).then_some((key, now))
+            }
+            _ => None,
+        };
         self.clip = content;
         self.refresh_clipboard_panel();
+        self.refresh_editing_panel();
         self.update_chips();
     }
 
@@ -819,6 +915,7 @@ impl Board {
         self.cancel();
         self.close_settings();
         self.close_emoji();
+        self.close_editing();
         self.stop_emoji_search();
         self.clipboard_panel = Some(panel);
         self.refresh_clipboard_panel();
@@ -880,7 +977,13 @@ impl Board {
                     // An input method sends text only: the image goes on the
                     // clipboard, for the application to paste.
                     if let Some(data) = self.clipboard.image_data(&text) {
+                        if self.field.secure {
+                            return;
+                        }
                         self.clip_requests.push(Request::SetImage(data, clipboard::image_mime(&text).into()));
+                        self.fresh_image = None;
+                        self.pasted_image = Some(text);
+                        self.paste_chord();
                     }
                 } else {
                     self.engine.paste(&text);
@@ -909,6 +1012,165 @@ impl Board {
         self.refresh_clipboard_panel();
     }
 
+    /// The compositor sends shortcuts to applications (KWin's fake input).
+    pub fn set_chords(&mut self, available: bool) {
+        self.chords = available;
+        self.refresh_editing_panel();
+        self.update_chips();
+    }
+
+    pub fn editing_panel(&self) -> Option<&EditingPanel> {
+        self.editing_panel.as_ref()
+    }
+
+    fn can_select(&self) -> bool {
+        self.chords && !self.field.terminal
+    }
+
+    /// The Qt version's canCopy and canCut: the selection the field reports,
+    /// or Ctrl+C where the field reports nothing.
+    fn abilities(&self) -> Abilities {
+        let f = &self.field;
+        let copy = !f.secure && (!f.selected.is_empty() || (self.chords && !f.surrounding_known));
+        Abilities {
+            select: self.can_select(),
+            select_mode: f.select_mode,
+            copy,
+            cut: copy && !f.terminal,
+            paste: matches!(&self.clip, Content::Text(text) | Content::Secret(text) if !text.is_empty()),
+        }
+    }
+
+    /// Opens the text-editing panel in place of the keys.
+    pub fn open_editing(&mut self) {
+        let (Some(placement), Some((left, width)), Some(back)) = (&self.placement, self.column(), self.gear()) else { return };
+        let m = placement.metrics;
+        let view = Rect { x: 0.0, y: m.strip_height, w: placement.width as f32, h: placement.height as f32 - m.strip_height };
+        let mut panel = EditingPanel::new(view, back, left, width, m.key_gap, self.portrait());
+        panel.title = Texts::new(i18n::resolve(&self.settings.ui_language)).tr("Text editing").into();
+        self.engine.commit_composition();
+        self.cancel();
+        self.close_settings();
+        self.close_emoji();
+        self.close_clipboard();
+        self.stop_emoji_search();
+        self.editing_panel = Some(panel);
+        self.refresh_editing_panel();
+        self.after_engine();
+    }
+
+    pub fn close_editing(&mut self) {
+        if self.editing_panel.take().is_some() {
+            self.field.select_mode = false;
+            self.redraw_all();
+            self.chips_dirty = true;
+        }
+    }
+
+    fn refresh_editing_panel(&mut self) {
+        if self.editing_panel.is_none() {
+            return;
+        }
+        let can = self.abilities();
+        let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
+        let Some(panel) = &mut self.editing_panel else { return };
+        let old = panel.buttons.clone();
+        panel.set_abilities(can, |text| texts.tr(text).to_string());
+        if panel.buttons != old {
+            self.redraw_all();
+        }
+    }
+
+    fn editing_outcome(&mut self, outcome: editing_panel::Outcome) {
+        use editing_panel::Outcome as O;
+        match outcome {
+            O::Nothing => {}
+            O::Redraw => self.redraw_all(),
+            O::Close => self.close_editing(),
+            O::Press(button) => {
+                self.edit(button);
+                self.redraw_all();
+            }
+        }
+    }
+
+    /// A shortcut to the application, after the word being typed.
+    fn chord(&mut self, chord: Chord) {
+        if self.chords {
+            self.engine.chord(chord);
+        }
+    }
+
+    /// Ctrl+V: the application pastes what is on the clipboard (an image).
+    fn paste_chord(&mut self) {
+        if !self.field.secure {
+            self.chord(Chord::ctrl(ChordKey::V));
+        }
+    }
+
+    /// A button of the text-editing panel (the Qt version's bridge).
+    fn edit(&mut self, button: Button) {
+        let arrow = |key: Key, chord_key: ChordKey| (key, chord_key);
+        let movement = match button {
+            Button::Up => Some(arrow(Key::Up, ChordKey::Up)),
+            Button::Down => Some(arrow(Key::Down, ChordKey::Down)),
+            Button::Left => Some(arrow(Key::Left, ChordKey::Left)),
+            Button::Right => Some(arrow(Key::Right, ChordKey::Right)),
+            Button::Home => Some(arrow(Key::Home, ChordKey::Home)),
+            Button::End => Some(arrow(Key::End, ChordKey::End)),
+            _ => None,
+        };
+        if let Some((key, chord_key)) = movement {
+            // Selecting: Shift+arrow extends the selection.
+            if self.field.select_mode && self.can_select() {
+                self.chord(Chord::shift(chord_key));
+            } else {
+                self.engine.edit_key(key);
+            }
+            return self.after_engine();
+        }
+        let can = self.abilities();
+        match button {
+            Button::Select if can.select => self.field.select_mode = !self.field.select_mode,
+            Button::SelectAll if can.select => self.chord(Chord::ctrl(ChordKey::A)),
+            Button::Undo if can.select && !self.field.secure => self.chord(Chord::ctrl(ChordKey::Z)),
+            Button::Redo if can.select && !self.field.secure => self.chord(Chord::ctrl_shift(ChordKey::Z)),
+            Button::Copy if !self.field.secure => {
+                if self.chords {
+                    // The application copies its own selection; in a
+                    // terminal Ctrl+C would interrupt its program.
+                    let terminal = self.field.terminal;
+                    self.chord(if terminal { Chord::ctrl_shift(ChordKey::C) } else { Chord::ctrl(ChordKey::C) });
+                } else if !self.field.selected.is_empty() {
+                    self.clip_requests.push(Request::SetText(self.field.selected.clone()));
+                }
+            }
+            Button::Cut if can.cut => {
+                if self.chords {
+                    self.chord(Chord::ctrl(ChordKey::X));
+                    self.field.select_mode = false;
+                } else if !self.field.selected.is_empty() {
+                    let selected = std::mem::take(&mut self.field.selected);
+                    self.clip_requests.push(Request::SetText(selected));
+                    self.engine.edit_key(Key::Backspace); // deletes the selection
+                }
+            }
+            Button::Paste => match &self.clip {
+                Content::Text(text) | Content::Secret(text) if !text.is_empty() => {
+                    let text = text.clone();
+                    self.engine.paste(&text);
+                }
+                Content::Image(..) => self.paste_chord(),
+                _ => {}
+            },
+            Button::Delete => self.engine.edit_key(Key::Delete),
+            Button::Backspace => self.backspace(),
+            _ => {}
+        }
+        self.refresh_editing_panel();
+        self.after_engine();
+    }
+
     /// After anything that may have changed the text or the cursor.
     fn after_engine(&mut self) {
         self.update_auto_shift();
@@ -932,6 +1194,10 @@ impl Board {
         if let Some(panel) = &mut self.clipboard_panel {
             let outcome = panel.down(pointer, x, y, now);
             return self.clipboard_outcome(outcome);
+        }
+        if let Some(panel) = &mut self.editing_panel {
+            let outcome = panel.down(pointer, x, y);
+            return self.editing_outcome(outcome);
         }
         if let Some(at) = self.tools.iter().position(|tool| tool.rect.distance(x, y) == 0.0) {
             self.finish();
@@ -990,6 +1256,10 @@ impl Board {
             let outcome = panel.moved(pointer, x, y);
             return self.clipboard_outcome(outcome);
         }
+        if let Some(panel) = &mut self.editing_panel {
+            let outcome = panel.moved(pointer, x, y);
+            return self.editing_outcome(outcome);
+        }
         if self.held_gear == Some(pointer) && self.gear().is_none_or(|gear| gear.distance(x, y) > 10.0) {
             self.held_gear = None;
         }
@@ -1047,11 +1317,21 @@ impl Board {
             let outcome = panel.up(pointer);
             return self.clipboard_outcome(outcome);
         }
+        if let Some(panel) = &mut self.editing_panel {
+            let outcome = panel.up(pointer);
+            return self.editing_outcome(outcome);
+        }
         if let Some((_, at)) = self.held_tool.take_if(|(held, _)| *held == pointer) {
-            return match self.tools.get(at).map(|tool| tool.id) {
+            let id = self.tools.get(at).map(|tool| tool.id);
+            self.toolbar_expanded = id == Some("more");
+            self.chips_dirty = true;
+            return match id {
                 Some("clipboard") => self.open_clipboard(),
                 Some("emoji") => self.open_emoji(),
-                _ => {}
+                Some("text-editing") => self.open_editing(),
+                Some("settings") => self.open_settings(),
+                Some("one-handed") => self.comma_action(2),
+                _ => self.update_chips(),
             };
         }
         if let Some((_, result)) = self.held_search.take_if(|(held, _)| *held == pointer) {
@@ -1074,6 +1354,12 @@ impl Board {
                 if let Some(word) = self.save_candidate.take() {
                     self.engine.add_user_word(&word);
                 }
+                return self.after_engine();
+            }
+            if chip.image.is_some() {
+                // It is on the clipboard already: the application pastes it.
+                self.pasted_image = self.fresh_image.take().map(|(key, _)| key);
+                self.paste_chord();
                 return self.after_engine();
             }
             if chip.clipboard {
@@ -1132,6 +1418,9 @@ impl Board {
             panel.cancel();
         }
         if let Some(panel) = &mut self.clipboard_panel {
+            panel.cancel();
+        }
+        if let Some(panel) = &mut self.editing_panel {
             panel.cancel();
         }
         self.held_tool = None;
@@ -1417,6 +1706,9 @@ impl Board {
     /// A new text field: nothing is known about it yet.
     pub fn new_field(&mut self) {
         self.cancel();
+        self.field = FieldState::default();
+        self.toolbar_expanded = false;
+        self.refresh_editing_panel();
         self.engine.set_sensitive(false);
         self.engine.reset_input_context();
         self.after_engine();
@@ -1428,6 +1720,7 @@ impl Board {
         self.close_settings();
         self.close_emoji();
         self.close_clipboard();
+        self.close_editing();
         self.stop_emoji_search();
         self.engine.remember_composition_before_deactivation();
         self.new_field();
@@ -1444,7 +1737,12 @@ impl Board {
     /// in it (byte offsets).
     pub fn set_surrounding(&mut self, text: &str, cursor: usize, anchor: usize, now: u64) {
         self.engine.now = now as i64;
+        // The selection, for Copy and Cut.
+        let (from, to) = (cursor.min(anchor).min(text.len()), cursor.max(anchor).min(text.len()));
+        self.field.selected = text.get(from..to).unwrap_or_default().to_string();
+        self.field.surrounding_known = true;
         self.engine.sync_surrounding(text, cursor, anchor);
+        self.refresh_editing_panel();
         self.after_engine();
     }
 
@@ -1461,6 +1759,9 @@ impl Board {
         let restricted = matches!(purpose, 2..=6 | 9..=12);
         self.engine.set_sensitive(secure || restricted);
         self.engine.auto_capitalization_allowed = hint & LOWERCASE == 0 && !restricted;
+        self.field.secure = secure;
+        self.field.terminal = purpose == 12;
+        self.refresh_editing_panel();
         self.after_engine();
     }
 
@@ -2238,6 +2539,7 @@ mod emoji_tests {
 #[cfg(test)]
 mod clipboard_tests {
     use super::*;
+    use crate::editing_panel::Button;
 
     fn board() -> Board {
         let dir = std::env::temp_dir().join(format!("tastra-board-clip-{}", std::process::id()));
@@ -2265,7 +2567,7 @@ mod clipboard_tests {
     fn the_toolbar_opens_the_clipboard() {
         let mut b = board();
         let tools: Vec<_> = b.tools().iter().map(|tool| tool.id).collect();
-        assert_eq!(tools, ["clipboard", "emoji"]);
+        assert_eq!(tools, ["clipboard", "emoji", "text-editing"]);
         let clip = b.tools()[0].rect;
         tap(&mut b, mid(clip), 0);
         let panel = b.clipboard_panel().expect("open");
@@ -2325,5 +2627,133 @@ mod clipboard_tests {
         assert!(b.clipboard_panel().unwrap().entries[0].image.is_some());
         tap(&mut b, (entry.x + 20.0, entry.y + 10.0), 5000);
         assert_eq!(b.take_clipboard_requests(), [Request::SetImage(png, "image/png".into())]);
+    }
+
+    fn chords(board: &mut Board) -> Vec<Op> {
+        board.take_outputs().into_iter().filter(|op| matches!(op, Op::Chord(_) | Op::Key(_))).collect()
+    }
+
+    fn press(board: &mut Board, which: Button, now: u64) {
+        let at = mid(board.editing_panel().unwrap().buttons.iter().find(|b| b.button == which).expect("shown").rect);
+        tap(board, at, now);
+    }
+
+    #[test]
+    fn the_editing_panel_moves_selects_and_copies_with_shortcuts() {
+        let mut b = board();
+        b.set_chords(true);
+        let edit = b.tools().iter().find(|tool| tool.id == "text-editing").unwrap().rect;
+        tap(&mut b, mid(edit), 0);
+        let panel = b.editing_panel().expect("open");
+        assert_eq!(panel.title, "Text editing");
+        assert_eq!(panel.buttons.len(), 15);
+        press(&mut b, Button::Left, 10);
+        assert_eq!(chords(&mut b), [Op::Key(Key::Left)]);
+        // Select: the arrows extend the selection with Shift.
+        press(&mut b, Button::Select, 20);
+        assert!(b.editing_panel().unwrap().buttons.iter().any(|b| b.button == Button::Select && b.accent));
+        press(&mut b, Button::Right, 30);
+        assert_eq!(chords(&mut b), [Op::Chord(Chord::shift(ChordKey::Right))]);
+        press(&mut b, Button::Copy, 40);
+        press(&mut b, Button::Cut, 50);
+        press(&mut b, Button::SelectAll, 60);
+        press(&mut b, Button::Undo, 70);
+        press(&mut b, Button::Redo, 80);
+        press(&mut b, Button::Delete, 90);
+        assert_eq!(
+            chords(&mut b),
+            [
+                Op::Chord(Chord::ctrl(ChordKey::C)),
+                Op::Chord(Chord::ctrl(ChordKey::X)),
+                Op::Chord(Chord::ctrl(ChordKey::A)),
+                Op::Chord(Chord::ctrl(ChordKey::Z)),
+                Op::Chord(Chord::ctrl_shift(ChordKey::Z)),
+                Op::Key(Key::Delete),
+            ]
+        );
+        // Cut ends the selecting.
+        assert!(!b.editing_panel().unwrap().buttons.iter().any(|b| b.accent));
+        // A terminal: Copy is Ctrl+Shift+C, no Cut, no Select.
+        b.set_content_type(0, 12);
+        assert!(!b.editing_panel().unwrap().buttons.iter().any(|b| b.button == Button::Select));
+        press(&mut b, Button::Copy, 100);
+        assert_eq!(chords(&mut b), [Op::Chord(Chord::ctrl_shift(ChordKey::C))]);
+        assert!(!b.editing_panel().unwrap().buttons.iter().find(|b| b.button == Button::Cut).unwrap().enabled);
+        // A password: nothing is copied.
+        b.set_content_type(0, 8);
+        press(&mut b, Button::Copy, 110);
+        assert!(chords(&mut b).is_empty());
+        let back = b.editing_panel().unwrap().back;
+        tap(&mut b, mid(back), 120);
+        assert!(b.editing_panel().is_none());
+    }
+
+    #[test]
+    fn without_shortcuts_copy_and_cut_take_the_reported_selection() {
+        let mut b = board();
+        b.open_editing();
+        assert!(!b.editing_panel().unwrap().buttons.iter().any(|b| b.button == Button::Select || b.button == Button::Undo));
+        let copy = b.editing_panel().unwrap().buttons.iter().find(|b| b.button == Button::Copy).unwrap().clone();
+        assert!(!copy.enabled, "nothing selected");
+        b.set_surrounding("Hello wörld", 6, 12, 0);
+        press(&mut b, Button::Copy, 10);
+        assert_eq!(b.take_clipboard_requests(), [Request::SetText("wörld".into())]);
+        press(&mut b, Button::Cut, 20);
+        assert_eq!(b.take_clipboard_requests(), [Request::SetText("wörld".into())]);
+        assert_eq!(chords(&mut b), [Op::Key(Key::Backspace)]);
+        // Paste: the clipboard's text.
+        b.clipboard_changed(Content::Text("pasted".into()), 30);
+        press(&mut b, Button::Paste, 40);
+        assert_eq!(sent(&mut b), "pasted");
+    }
+
+    #[test]
+    fn dots_show_the_toolbar_in_place_of_the_words() {
+        let mut b = board();
+        let at = b.placement().unwrap().keys.iter().find(|k| k.key.action == Action::Text("t".into())).unwrap().rect;
+        tap(&mut b, mid(at), 0);
+        assert!(!b.chips().is_empty(), "words");
+        let tools: Vec<_> = b.tools().iter().map(|tool| tool.id).collect();
+        assert_eq!(tools, ["more"]);
+        let more = b.tools()[0].rect;
+        assert!(b.chips().iter().all(|chip| chip.rect.x + chip.rect.w <= more.x + 0.5), "the words leave room");
+        tap(&mut b, mid(more), 10);
+        assert!(b.chips().is_empty());
+        let tools: Vec<_> = b.tools().iter().map(|tool| tool.id).collect();
+        assert_eq!(tools, ["less", "clipboard", "emoji", "text-editing"]);
+        let less = b.tools()[0].rect;
+        tap(&mut b, mid(less), 20);
+        assert!(!b.chips().is_empty(), "the words are back");
+        // A tool closes the toolbar again.
+        let first = b.tools()[0].rect;
+        tap(&mut b, mid(first), 30);
+        let edit = b.tools().iter().find(|tool| tool.id == "text-editing").unwrap().rect;
+        tap(&mut b, mid(edit), 40);
+        assert!(b.editing_panel().is_some());
+    }
+
+    #[test]
+    fn a_fresh_image_is_pasted_with_ctrl_v() {
+        let mut b = board();
+        let png = std::rc::Rc::new(vec![9u8, 8, 7]);
+        b.clipboard_changed(Content::Image(png.clone(), "image/png".into()), 1000);
+        assert!(b.chips().is_empty(), "no shortcuts: no chip");
+        b.set_chords(true);
+        b.clipboard_changed(Content::Image(png.clone(), "image/png".into()), 1000);
+        let chip = b.chips().first().expect("the image chip").clone();
+        assert!(chip.image.is_some());
+        tap(&mut b, mid(chip.rect), 2000);
+        assert_eq!(chords(&mut b), [Op::Chord(Chord::ctrl(ChordKey::V))]);
+        assert!(b.chips().is_empty(), "offered once");
+        // An image pasted from the history goes on the clipboard, then Ctrl+V;
+        // the clipboard telling of it again offers nothing.
+        b.open_clipboard();
+        let entry = b.clipboard_panel().unwrap().entry_rect(0);
+        tap(&mut b, (entry.x + 20.0, entry.y + 10.0), 3000);
+        assert_eq!(b.take_clipboard_requests(), [Request::SetImage(png.clone(), "image/png".into())]);
+        assert_eq!(chords(&mut b), [Op::Chord(Chord::ctrl(ChordKey::V))]);
+        b.close_clipboard();
+        b.clipboard_changed(Content::Image(png, "image/png".into()), 3100);
+        assert!(b.chips().is_empty());
     }
 }

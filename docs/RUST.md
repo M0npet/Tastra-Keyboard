@@ -9,9 +9,9 @@ that the data in `data/` and the Qt tests can be carried over.
 
 | Crate | What it is |
 | --- | --- |
-| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `settings` (the file; `qtsettings` reads the Qt version's), `settings_screen`, `emoji` (the catalog), `emoji_panel`, `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`), `glide` (path geometry), `hunspell` (libhunspell, loaded with `dlopen`), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no crates. |
+| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `settings` (the file; `qtsettings` reads the Qt version's), `settings_screen`, `emoji` (the catalog), `emoji_panel`, `clipboard`, `clipboard_panel`, `editing_panel`, `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`), `glide` (path geometry), `hunspell` (libhunspell, loaded with `dlopen`), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no crates. |
 | `crates/tastra-render` | Draws the keyboard on the CPU with tiny-skia, straight into the `wl_shm` pixel format. Letters are glyph outlines from the system font (ttf-parser); emoji are the colour font's PNG pictures, scaled once per size. |
-| `crates/tastra-wayland` | The program `tastra`. One module per kind of compositor: `kwin` (`zwp_input_method_v1` + `zwp_input_panel_v1`). wlroots (`layer-shell` + `input-method-v2`) comes next. |
+| `crates/tastra-wayland` | The program `tastra`. One module per kind of compositor: `kwin` (`zwp_input_method_v1` + `zwp_input_panel_v1`), with `datacontrol` (clipboard) and `fakeinput` (shortcuts). wlroots (`layer-shell` + `input-method-v2`) comes next. |
 
 No UI toolkit. The Wayland side uses `wayland-client` and `wayland-protocols`
 directly rather than smithay-client-toolkit: the toolkit has neither of the
@@ -125,11 +125,23 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   pinned items kept, a long press pins, × removes, images as PNG pictures),
   a fresh copy and the addresses, numbers and dates in it offered in the
   strip for a minute; password managers' secrets are pasted but never kept.
-  An image from the history goes on the clipboard; pasting it with Ctrl+V
-  (KDE fake-input) is not there yet.
+  An image from the history goes on the clipboard and Ctrl+V pastes it; an
+  image copied in the last minute is offered in the strip as a picture.
 
-Not yet: a photo behind the keys, editing panel, voice, Morse, sounds,
-shortcuts.
+- Text-editing panel (the Qt version's, Gboard's): arrows, Home, End,
+  Select (the arrows then extend the selection with Shift), Select all,
+  Copy, Cut, Paste, Undo, Redo, Delete, Backspace. Shortcuts go through
+  KWin's `org_kde_kwin_fake_input` (`fakeinput.rs`, bindings generated
+  from `protocols/fake-input.xml`; keysyms from version 6, key codes
+  before); without it Copy and Cut take the selection the field reports.
+  In a terminal Copy is Ctrl+Shift+C; nothing is copied from a password.
+- Toolbar: clipboard, emoji, text editing (default), settings and
+  one-handed when chosen; ••• at the right of the words shows it in their
+  place, ‹ brings them back.
+
+Not yet: a photo behind the keys, voice, Morse, sounds, text shortcuts,
+the personal dictionary as a list, key popups, resize, the delete gesture
+(slide left from Backspace).
 
 ## How it stays light
 

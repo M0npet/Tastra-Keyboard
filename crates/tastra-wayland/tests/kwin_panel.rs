@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use tastra_core::board::Board;
+use tastra_core::editing_panel::Button;
 use tastra_core::geometry::{Metrics, Placement};
 use tastra_core::model::Action;
 use wayland_protocols::ext::data_control::v1::server::{
@@ -55,6 +56,23 @@ use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalD
 
 type Rect = (i32, i32, i32, i32);
 
+/// KWin's fake input, the compositor's side.
+#[allow(dead_code, non_camel_case_types, non_upper_case_globals, unused_imports, clippy::all)]
+mod fake_input {
+    use wayland_server;
+    use wayland_server::protocol::*;
+
+    pub mod __interfaces {
+        use wayland_server::backend as wayland_backend;
+        use wayland_server::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("../../protocols/fake-input.xml");
+    }
+    use self::__interfaces::*;
+
+    wayland_scanner::generate_server_code!("../../protocols/fake-input.xml");
+}
+use fake_input::org_kde_kwin_fake_input::{self, OrgKdeKwinFakeInput};
+
 #[derive(Clone)]
 struct BufferInfo {
     file: Arc<File>,
@@ -83,6 +101,8 @@ enum Sent {
     Text(u32, String),
     Preedit(u32, String, String),
     Keysym(u32, u32, u32),
+    /// A key of the fake keyboard: keysym, pressed.
+    Fake(u32, u32),
 }
 
 #[derive(Default)]
@@ -157,6 +177,23 @@ global!(WlOutput, |state, output| {
 });
 
 global!(ExtDataControlManagerV1, |_state, _resource| {});
+global!(OrgKdeKwinFakeInput, |_state, _resource| {});
+
+impl Dispatch<OrgKdeKwinFakeInput, ()> for Server {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &OrgKdeKwinFakeInput,
+        request: org_kde_kwin_fake_input::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        if let org_kde_kwin_fake_input::Request::KeyboardKeysym { keysym, state: pressed } = request {
+            state.sent.push(Sent::Fake(keysym, pressed));
+        }
+    }
+}
 silent!(ExtDataControlDeviceV1: (), ExtDataControlSourceV1: ());
 
 impl Dispatch<ExtDataControlManagerV1, ()> for Server {
@@ -479,6 +516,7 @@ impl Harness {
         handle.create_global::<Server, ZwpInputMethodV1, ()>(1, ());
         handle.create_global::<Server, ZwpInputPanelV1, ()>(1, ());
         handle.create_global::<Server, ExtDataControlManagerV1, ()>(1, ());
+        handle.create_global::<Server, OrgKdeKwinFakeInput, ()>(6, ());
         if fractional {
             handle.create_global::<Server, ZxdgOutputManagerV1, ()>(3, ());
             handle.create_global::<Server, WpViewporter, ()>(1, ());
@@ -812,4 +850,30 @@ fn the_clipboard_through_data_control() {
     touch.frame();
     h.until_sent(1);
     assert_eq!(h.server.sent.last(), Some(&Sent::Text(1, "+49 151 2345 6789".into())));
+}
+
+#[test]
+fn the_editing_panel_sends_shortcuts_through_fake_input() {
+    let mut h = Harness::new(false);
+    h.until("the keyboard to connect", |s| s.input_method.is_some() && s.touch.is_some());
+    let _context = h.activate(1);
+    h.until_up();
+    // Where the toolbar and the panel's buttons are.
+    let mut board = Board::default();
+    board.resize(1280, Metrics::for_screen(1280, 800));
+    board.set_chords(true);
+    let edit = board.tools().iter().find(|tool| tool.id == "text-editing").unwrap().rect;
+    board.open_editing();
+    let copy = board.editing_panel().unwrap().buttons.iter().find(|b| b.button == Button::Copy).unwrap().rect;
+    let (touch, surface) = (h.server.touch.clone().unwrap(), h.server.surface.clone().unwrap());
+    for (serial, r) in [(100, edit), (102, copy)] {
+        touch.down(serial, 0, &surface, 0, f64::from(r.x + r.w / 2.0), f64::from(r.y + r.h / 2.0));
+        touch.frame();
+        touch.up(serial + 1, 0, 0);
+        touch.frame();
+        h.wait(Duration::from_millis(50));
+    }
+    h.until_sent(4);
+    // Ctrl+C: Control_L, c, c, Control_L.
+    assert_eq!(h.server.sent, [Sent::Fake(0xffe3, 1), Sent::Fake(0x63, 1), Sent::Fake(0x63, 0), Sent::Fake(0xffe3, 0)]);
 }

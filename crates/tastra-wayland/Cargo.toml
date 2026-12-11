@@ -16,6 +16,7 @@ tastra-render.workspace = true
 libc = "0.2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+wayland-scanner = "0.31"
 
 [dev-dependencies]
 wayland-server = "0.31"

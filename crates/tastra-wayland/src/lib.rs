@@ -4,5 +4,6 @@
 //! `zwp_input_method_v1` and `zwp_input_panel_v1`.
 
 mod datacontrol;
+pub mod fakeinput;
 pub mod kwin;
 mod shm;

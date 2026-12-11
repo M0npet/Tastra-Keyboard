@@ -115,6 +115,14 @@ impl Session {
             }
             Key::Backspace => {}
             Key::Return => self.insert("\n"),
+            Key::Delete if self.field.cursor < self.field.text.len() => {
+                self.field.text.remove(self.field.cursor);
+            }
+            Key::Left => self.field.cursor = self.field.cursor.saturating_sub(1),
+            Key::Right => self.field.cursor = (self.field.cursor + 1).min(self.field.text.len()),
+            Key::Home | Key::Up => self.field.cursor = 0,
+            Key::End | Key::Down => self.field.cursor = self.field.text.len(),
+            Key::Delete => {}
         }
     }
 
@@ -130,6 +138,8 @@ impl Session {
             // asks the widget for its text and sends that back.
             let mut changed = true;
             match op {
+                // No shortcuts in this simulation.
+                Op::Chord(_) => continue,
                 Op::Key(key) => {
                     keys.push(key); // GDK handles these later
                     continue;

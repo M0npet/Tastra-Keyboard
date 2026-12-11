@@ -6,7 +6,9 @@
 //! `settings`, `settings-theme` (scrolled to the theme), `light`, `teal`, `ocean`,
 //! `clipboard` (the panel), `clipboard-strip` (a fresh copy in the strip),
 //! `emoji` (the panel), `emoji-tones`, `emoji-search`, `emoji-row` (the row,
-//! the emoji key and an emoji suggested for "pizza"). Emoji from
+//! the emoji key and an emoji suggested for "pizza"), `editing` (the text-editing
+//! panel), `image-chip` (a fresh `$CLIP_PNG` in the strip), `toolbar` (every
+//! toolbar button); `typing` shows ••• after the words. Emoji from
 //! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
 
 use std::time::Instant;
@@ -105,6 +107,22 @@ fn main() {
             if state == "clipboard" {
                 board.open_clipboard();
             }
+        }
+        "editing" => {
+            board.set_chords(true);
+            board.set_surrounding("Hello world", 6, 11, 0);
+            board.open_editing();
+        }
+        "image-chip" => {
+            board.set_chords(true);
+            let png = std::env::var_os("CLIP_PNG").and_then(|path| std::fs::read(path).ok()).unwrap_or_default();
+            board.clipboard_changed(tastra_core::clipboard::Content::Image(std::rc::Rc::new(png), "image/png".into()), 0);
+        }
+        "toolbar" => {
+            board.apply_settings(tastra_core::settings::Settings {
+                toolbar_items: Some(["clipboard", "emoji", "text-editing", "one-handed", "settings"].map(String::from).to_vec()),
+                ..board.settings().clone()
+            });
         }
         "emoji-row" => {
             for key in ["p", "i", "z", "z", "a"] {

@@ -17,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use tastra_core::board::{Board, Dirty, Key, Op, KEYSYM_BACKSPACE, KEYSYM_RETURN};
+use tastra_core::board::{Board, Dirty, Op};
 use tastra_core::geometry::Metrics;
 use tastra_core::lexicon::{import_qt_learning, Paths};
 use tastra_core::reveal::{plasma_duration_ms, Reveal};
@@ -57,6 +57,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
 };
 
 use crate::datacontrol::DataControl;
+use crate::fakeinput::{protocol::org_kde_kwin_fake_input::OrgKdeKwinFakeInput, FakeInput};
 use crate::shm::{BufferId, Pool};
 use tastra_core::clipboard::Request;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
@@ -180,6 +181,8 @@ pub(crate) struct App {
     data_control: Option<ExtDataControlManagerV1>,
     /// The desktop clipboard, if the compositor offers ext-data-control.
     clipboard: Option<DataControl>,
+    /// Shortcuts for the text-editing panel, if the compositor is KWin.
+    fake_input: Option<FakeInput>,
     screen: Screen,
 
     touch: Option<WlTouch>,
@@ -248,6 +251,7 @@ impl App {
             input_panel: None,
             data_control: None,
             clipboard: None,
+            fake_input: None,
             screen: Screen { integer_scale: 1, ..Screen::default() },
             touch: None,
             pointer: None,
@@ -306,10 +310,15 @@ impl App {
         if let Some(content) = clipboard.take_changed() {
             self.board.clipboard_changed(content, now);
         }
-        for request in self.board.take_clipboard_requests() {
+        Self::send_clipboard_requests(&mut self.board, clipboard, &self.qh);
+    }
+
+    /// The keyboard's copies, before the Ctrl+V that pastes them.
+    fn send_clipboard_requests(board: &mut Board, clipboard: &mut DataControl, qh: &QueueHandle<App>) {
+        for request in board.take_clipboard_requests() {
             match request {
-                Request::SetText(text) => clipboard.set_text(&text, &self.qh),
-                Request::SetImage(data, mime) => clipboard.set_image(data, &mime, &self.qh),
+                Request::SetText(text) => clipboard.set_text(&text, qh),
+                Request::SetImage(data, mime) => clipboard.set_image(data, &mime, qh),
             }
         }
     }
@@ -375,6 +384,9 @@ impl App {
 
     /// Sends what the board typed and draws what it changed.
     fn sync(&mut self) {
+        if let Some(clipboard) = &mut self.clipboard {
+            Self::send_clipboard_requests(&mut self.board, clipboard, &self.qh);
+        }
         for op in self.board.take_outputs() {
             let Some(context) = &self.context else { continue };
             match op {
@@ -402,11 +414,13 @@ impl App {
                 // as before = -index, after = index + length; the client
                 // applies it together with the commit_string that follows.
                 Op::Delete { before, after } => context.delete_surrounding_text(-(before as i32), (before + after) as u32),
+                Op::Chord(chord) => {
+                    if let Some(fake_input) = &self.fake_input {
+                        fake_input.send(chord);
+                    }
+                }
                 Op::Key(key) => {
-                    let sym = match key {
-                        Key::Backspace => KEYSYM_BACKSPACE,
-                        Key::Return => KEYSYM_RETURN,
-                    };
+                    let sym = key.keysym();
                     let time = self.now() as u32;
                     context.keysym(self.serial, time, sym, 1, 0);
                     context.keysym(self.serial, time, sym, 0, 0);
@@ -729,6 +743,11 @@ impl Dispatch<WlRegistry, ()> for App {
             "zwp_input_method_v1" => app.input_method = Some(registry.bind(name, 1, qh, ())),
             "zwp_input_panel_v1" => app.input_panel = Some(registry.bind(name, 1, qh, ())),
             "ext_data_control_manager_v1" => app.data_control = Some(registry.bind(name, 1, qh, ())),
+            "org_kde_kwin_fake_input" if version >= crate::fakeinput::MIN_VERSION && app.fake_input.is_none() => {
+                let proxy: OrgKdeKwinFakeInput = registry.bind(name, version.min(6), qh, ());
+                app.fake_input = Some(FakeInput::new(proxy));
+                app.board.set_chords(true);
+            }
             _ => {}
         }
     }

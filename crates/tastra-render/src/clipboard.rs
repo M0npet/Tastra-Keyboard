@@ -156,9 +156,14 @@ impl Renderer {
             let glyph = match tool.id {
                 "clipboard" => "▣",
                 "emoji" => "☺",
+                "text-editing" => "↔",
+                "settings" => "⚙",
+                "one-handed" => "✋",
+                "more" => "•••",
+                "less" => "‹",
                 _ => "•",
             };
-            let size = placement.metrics.font_size * 0.88;
+            let size = placement.metrics.font_size * if tool.id == "more" { 0.7 } else { 0.88 };
             self.text_at(pixmap, glyph, size, r.x + r.w / 2.0, r.y + r.h / 2.0, r.w, true, self.theme.text, scale);
         }
     }
@@ -181,6 +186,11 @@ impl Renderer {
             self.text(pixmap, "\u{1F4CB}", size * 0.9, (x + size * 0.45, r.y + r.h / 2.0), theme.text, to_pixels);
             x += size + 6.0;
             room -= size + 6.0;
+        }
+        if let Some(data) = &chip.image {
+            // A copied image: its picture, pasted with Ctrl+V.
+            self.thumbnail(pixmap, data, Area { x, y: r.y + 4.0, w: room, h: r.h - 8.0 }, scale);
+            return;
         }
         let text = ellipsis(&chip.text, 60);
         self.text_at(pixmap, &text, size * 0.9, x + room / 2.0, r.y + r.h / 2.0, room, true, theme.text, scale);
