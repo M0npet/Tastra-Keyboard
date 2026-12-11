@@ -20,7 +20,8 @@ use crate::geometry::{Metrics, Placement, Rect};
 use crate::glide::Point;
 use crate::i18n::{self, Texts};
 use crate::lexicon::{Lexicon, Paths};
-use crate::model::{Action, Arrangement, Model, Shift, LANGUAGES};
+use crate::model::{Action, Arrangement, Model, Shift, LANGUAGES, MORSE};
+use crate::morse::{self, Keyer};
 use crate::settings::Settings;
 use crate::settings_screen::{self, Outcome, SettingsScreen};
 use crate::shortcuts::Shortcuts;
@@ -33,6 +34,11 @@ pub const KEYSYM_RETURN: u32 = 0xff0d;
 const REPEAT_MS: u64 = 75;
 const FAST_REPEAT_MS: u64 = 40;
 const FAST_REPEAT_AFTER: u32 = 12;
+/// A Morse key held with "Key repeat" on keys again every 220 ms (the Qt
+/// version's).
+const MORSE_REPEAT_MS: u64 = 220;
+/// The strip shows up to this many signs a Morse code can still become.
+const MORSE_HINTS: usize = 8;
 
 /// What the backend has to draw again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -114,6 +120,22 @@ pub struct Chip {
     pub clipboard: bool,
     /// An image copied just now (the chip pastes it with Ctrl+V).
     pub image: Option<Rc<Vec<u8>>>,
+    /// The Morse code being keyed (tap sends it) or a sign it can still
+    /// become (tap types that sign, `text`).
+    pub morse: Option<MorseChip>,
+}
+
+/// What a Morse chip of the strip shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorseChip {
+    /// The sign, capital with Shift; "?" while the code is no sign.
+    pub label: String,
+    /// The code keyed so far, as • and —.
+    pub keyed: String,
+    /// What is left to key for this sign (empty for the keyed one).
+    pub rest: String,
+    /// The keyed code itself, not a sign it can become.
+    pub now: bool,
 }
 
 /// A button of the toolbar in the strip (when it has no words).
@@ -217,6 +239,12 @@ pub struct Board {
     pasted_image: Option<String>,
     /// The user's shortcuts ("omw" -> "on my way").
     pub shortcuts: Shortcuts,
+    /// The dots and dashes of the Morse layout, until the sign is sent.
+    morse: Keyer,
+    /// When a pause sends the keyed sign (the character timeout).
+    morse_send_at: Option<u64>,
+    /// When a pause after a sent sign ends the word (the word timeout).
+    morse_space_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -358,6 +386,9 @@ impl Board {
         self.glide_disabled = !s.glide;
 
         let after = (self.model.languages().iter().map(|l| l.code).collect::<Vec<_>>(), self.model.language().code, self.model.layout());
+        if before.1 != after.1 || self.model.variant(after.1) != MORSE {
+            self.drop_morse(); // another language or layout: the keyed code is forgotten
+        }
         if before.0 != after.0 || before.1 != after.1 || self.engine.language() != self.model.language().code {
             self.language_changed();
         } else if before.2 != after.2 {
@@ -582,6 +613,13 @@ impl Board {
     }
 
     fn backspace(&mut self) {
+        self.morse_space_at = None;
+        if self.morse.backspace() {
+            // A dot or dash taken back; the pause counts from now.
+            let timeout = self.settings.morse_character_timeout;
+            self.morse_send_at = (self.morse.pending() && timeout > 0).then(|| self.engine.now.max(0) as u64 + u64::from(timeout));
+            return self.update_chips();
+        }
         if !self.type_into_search("\u{8}") {
             self.engine.backspace();
         }
@@ -751,6 +789,8 @@ impl Board {
         let more_w = tool_w + 8.0;
         let chips: Vec<Chip> = if self.emoji_search.is_some() {
             Vec::new()
+        } else if self.morse.pending() {
+            self.morse_chips(left, content, m.strip_height, m.font_size * 0.78, portrait)
         } else if let Some(word) = &self.save_candidate {
             let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
             let text = texts.tr1("＋ Add “%1” to dictionary", word);
@@ -761,6 +801,7 @@ impl Board {
                 save: true,
                 clipboard: false,
                 image: None,
+                morse: None,
             }]
         } else if self.toolbar_expanded {
             Vec::new()
@@ -775,12 +816,20 @@ impl Board {
                 .enumerate()
                 .map(|(index, text)| {
                     let rect = Rect { x: left + index as f32 * cell, y: 0.0, w: cell, h: m.strip_height };
-                    Chip { correction: !target.is_empty() && text == target, text, rect, save: false, clipboard: false, image: None }
+                    Chip {
+                        correction: !target.is_empty() && text == target,
+                        text,
+                        rect,
+                        save: false,
+                        clipboard: false,
+                        image: None,
+                        morse: None,
+                    }
                 })
                 .collect()
         };
         let chips = if chips.is_empty() && !self.toolbar_expanded { self.clipboard_chips(left, content, m.strip_height) } else { chips };
-        let words = chips.iter().any(|chip| !chip.clipboard && !chip.save);
+        let words = chips.iter().any(|chip| !chip.clipboard && !chip.save && chip.morse.is_none());
         let mut tools = Vec::new();
         if words {
             let rect = Rect { x: left + content - more_w, y: 5.0, w: more_w, h: m.strip_height - 10.0 };
@@ -817,6 +866,120 @@ impl Board {
         }
     }
 
+    /// The Morse strip (the Qt version's): the keyed dots and dashes and
+    /// what they type now, then the signs they can still become, a chart to
+    /// learn from while keying.
+    fn morse_chips(&self, left: f32, room: f32, height: f32, size: f32, portrait: bool) -> Vec<Chip> {
+        let language = self.model.language().code;
+        let code = self.morse.code();
+        let keyed = morse::glyphs(code);
+        let label = |text: &str| {
+            let mut chars = text.chars();
+            match chars.next() {
+                Some(first) if self.model.uppercase() => first.to_uppercase().chain(chars).collect(),
+                _ => text.to_string(),
+            }
+        };
+        let now_text = morse::text(code, language);
+        let now_label = now_text.map_or_else(|| "?".to_string(), label);
+        // About as wide as its text: • is narrow, — a whole em.
+        let dashes = code.chars().filter(|c| *c == '-').count() as f32;
+        let dots = code.len() as f32 - dashes;
+        let now_w = 32.0 + size * (0.45 * dots + 1.0 * dashes + 0.6 * (3.0 + now_label.chars().count() as f32));
+        let (hint_w, spacing) = (if portrait { 104.0 } else { 96.0 }, 6.0);
+        let fit = ((room - now_w - 40.0) / (hint_w + spacing)).floor().max(0.0) as usize;
+        let hints = morse::continuations(code, language, MORSE_HINTS.min(fit));
+        let total = now_w + hints.len() as f32 * (hint_w + spacing);
+        let mut x = left + (room - total).max(0.0) / 2.0;
+        let chip = |text: String, x: f32, w: f32, morse: MorseChip| Chip {
+            text,
+            rect: Rect { x, y: 5.0, w, h: height - 10.0 },
+            correction: false,
+            save: false,
+            clipboard: false,
+            image: None,
+            morse: Some(morse),
+        };
+        let mut chips = vec![chip(
+            now_text.unwrap_or_default().to_string(),
+            x,
+            now_w,
+            MorseChip { label: now_label, keyed: keyed.clone(), rest: String::new(), now: true },
+        )];
+        x += now_w + spacing;
+        for (text, sign) in hints {
+            let rest = morse::glyphs(&sign[code.len()..]);
+            chips.push(chip(text.to_string(), x, hint_w, MorseChip { label: label(text), keyed: keyed.clone(), rest, now: false }));
+            x += hint_w + spacing;
+        }
+        chips
+    }
+
+    /// A dot or a dash of the Morse layout; a pause sends the sign.
+    fn key_morse(&mut self, dash: bool) {
+        self.morse_space_at = None;
+        if !self.morse.key(dash) {
+            return; // longer than any sign
+        }
+        let timeout = self.settings.morse_character_timeout;
+        self.morse_send_at = (timeout > 0).then(|| self.engine.now.max(0) as u64 + u64::from(timeout));
+        self.update_chips();
+    }
+
+    /// Types the keyed sign; false when nothing was keyed.
+    fn send_morse(&mut self) -> bool {
+        self.morse_send_at = None;
+        if !self.morse.pending() {
+            return false;
+        }
+        let text = self.morse.take(self.model.language().code);
+        self.type_morse(text.unwrap_or_default());
+        true
+    }
+
+    /// A sign of the Morse layout: letters build the word (German "ch" is
+    /// two), the rest is typed as a key's text.
+    fn type_morse(&mut self, text: &str) {
+        if text.is_empty() {
+            return self.update_chips(); // no sign: nothing is typed
+        }
+        if text.chars().next().is_some_and(char::is_alphabetic) {
+            for letter in text.chars() {
+                let cased = self.model.cased(&letter.to_string());
+                self.type_text(&cased);
+            }
+        } else {
+            self.type_text(text);
+        }
+        let timeout = self.settings.morse_word_timeout;
+        self.morse_space_at = (timeout > 0).then(|| self.engine.now.max(0) as u64 + u64::from(timeout));
+    }
+
+    /// Another key: what was keyed is typed first.
+    fn flush_morse(&mut self) {
+        self.morse_space_at = None;
+        self.send_morse();
+    }
+
+    /// The language or layout changed: what was keyed is forgotten.
+    fn drop_morse(&mut self) {
+        self.morse_send_at = None;
+        self.morse_space_at = None;
+        if self.morse.pending() {
+            self.morse.clear();
+            self.update_chips();
+        }
+    }
+
+    /// Dot (false) or dash (true), if the key is one.
+    fn morse_key(&self, key: usize) -> Option<bool> {
+        match self.action(key)? {
+            Action::MorseDot => Some(false),
+            Action::MorseDash => Some(true),
+            _ => None,
+        }
+    }
+
     /// Gboard: what was copied in the last minute, and the addresses and
     /// numbers in it, while nothing is being typed.
     fn clipboard_chips(&self, left: f32, room: f32, height: f32) -> Vec<Chip> {
@@ -844,6 +1007,7 @@ impl Board {
                 save: false,
                 clipboard: true,
                 image: None,
+                morse: None,
             });
             x += w + gap;
         }
@@ -867,6 +1031,7 @@ impl Board {
             save: false,
             clipboard: true,
             image: Some(data.clone()),
+            morse: None,
         })
     }
 
@@ -1417,6 +1582,17 @@ impl Board {
                 return;
             }
             let chip = self.chips[held.chip].clone();
+            if let Some(morse) = &chip.morse {
+                if morse.now {
+                    self.send_morse();
+                } else {
+                    // A sign the code can become: typed in its place.
+                    self.morse_send_at = None;
+                    self.morse.clear();
+                    self.type_morse(&chip.text);
+                }
+                return self.after_engine();
+            }
             if chip.save {
                 if let Some(word) = self.save_candidate.take() {
                     self.engine.add_user_word(&word);
@@ -1522,6 +1698,7 @@ impl Board {
             if popup.actions {
                 return self.comma_action(popup.selected);
             }
+            self.flush_morse();
             self.type_text(&popup.choices[popup.selected]);
         } else if let (Some(path), Some((start_key, start))) = (&held.glide, held.origin) {
             // The trail goes with the finger.
@@ -1669,6 +1846,15 @@ impl Board {
         let Some(action) = self.action(key) else { return };
         self.clip_fresh = None; // typing dismisses the paste offer
         match action {
+            Action::MorseDot => return self.key_morse(false),
+            Action::MorseDash => return self.key_morse(true),
+            // Gboard: Space sends the keyed sign (and types no space).
+            Action::Space if self.send_morse() => return self.after_engine(),
+            Action::Space | Action::Backspace | Action::Shift => self.morse_space_at = None,
+            Action::Language => self.drop_morse(),
+            _ => self.flush_morse(),
+        }
+        match action {
             Action::Text(text) => return self.type_text(&self.model.cased(&text)),
             Action::Space if self.type_into_search(" ") => {}
             Action::Space => self.engine.space(),
@@ -1690,6 +1876,7 @@ impl Board {
                 self.model.toggle_symbol_page();
                 return self.relayout();
             }
+            Action::MorseDot | Action::MorseDash => {}
             Action::Language => {
                 // The word being typed stays, as on a focus change.
                 self.engine.commit_composition();
@@ -1705,6 +1892,17 @@ impl Board {
     /// Moves time on: Backspace repeats, a held key opens its choices.
     pub fn tick(&mut self, now: u64) {
         self.engine.now = now as i64;
+        if self.morse_send_at.is_some_and(|at| now >= at) {
+            self.send_morse();
+            self.after_engine();
+        }
+        if self.morse_space_at.take_if(|at| now >= *at).is_some() && !self.morse.pending() && !self.engine.current_word().is_empty() {
+            // Gboard "Word timeout": a pause after the letters ends the word.
+            if !self.type_into_search(" ") {
+                self.engine.space();
+            }
+            self.after_engine();
+        }
         let long_press = self.long_press_ms();
         if let Some(panel) = &mut self.emoji_panel {
             let outcome = panel.tick(now, long_press, &self.emoji);
@@ -1717,7 +1915,7 @@ impl Board {
         if let Some(held) = self.held_chip.filter(|held| !held.done && now >= held.since + long_press) {
             // Gboard: a long press removes a suggestion (a word, not a sign).
             let chip = self.chips[held.chip].clone();
-            if !chip.save && chip.text.chars().next().is_some_and(char::is_alphabetic) {
+            if !chip.save && chip.morse.is_none() && chip.text.chars().next().is_some_and(char::is_alphabetic) {
                 if chip.text == self.engine.phrase_suggestion() {
                     self.engine.forget_phrase(&chip.text);
                 } else {
@@ -1729,13 +1927,23 @@ impl Board {
             self.held_chip = Some(HeldChip { done: true, ..held });
             return;
         }
+        let Some(held) = &self.held else { return };
+        let key = held.key;
+        let morse = self.morse_key(key);
         let Some(held) = &mut self.held else { return };
         if let Some((at, count)) = held.repeat {
             if now >= at {
                 let count = count + 1;
-                let step = if count >= FAST_REPEAT_AFTER { FAST_REPEAT_MS } else { REPEAT_MS };
+                let step = match morse {
+                    Some(_) => MORSE_REPEAT_MS,
+                    None if count >= FAST_REPEAT_AFTER => FAST_REPEAT_MS,
+                    None => REPEAT_MS,
+                };
                 held.repeat = Some((now + step, count));
-                self.backspace();
+                match morse {
+                    Some(dash) => self.key_morse(dash),
+                    None => self.backspace(),
+                }
             }
             return;
         }
@@ -1743,7 +1951,12 @@ impl Board {
             return;
         }
         held.asked = true; // without choices the key is simply typed on release
-        let key = held.key;
+        if let Some(dash) = morse.filter(|_| self.settings.morse_key_repeat) {
+            // Gboard "Key repeat": a held Morse key keys again and again.
+            held.done = true;
+            held.repeat = Some((now + MORSE_REPEAT_MS, 0));
+            return self.key_morse(dash);
+        }
         let Some(placement) = &self.placement else { return };
         let Action::Text(text) = &placement.keys[key].key.action else { return };
         // The comma of the bottom row: Gboard's emoji, settings, one hand.
@@ -1764,8 +1977,12 @@ impl Board {
         self.redraw_all();
     }
 
-    /// When `tick` has work next, if a key is held.
+    /// When `tick` has work next: a key held, a Morse pause.
     pub fn deadline(&self) -> Option<u64> {
+        [self.held_deadline(), self.morse_send_at, self.morse_space_at].into_iter().flatten().min()
+    }
+
+    fn held_deadline(&self) -> Option<u64> {
         if let Some(panel) = &self.emoji_panel {
             return panel.deadline(self.long_press_ms());
         }
@@ -2886,5 +3103,167 @@ mod clipboard_tests {
             .collect();
         assert!(text.contains("on my way"), "{text:?}");
         std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod morse_tests {
+    use super::*;
+
+    fn board(change: impl FnOnce(&mut Settings)) -> Board {
+        let mut board = Board::default();
+        let mut settings = Settings::default();
+        settings.layout_variants.insert("en".into(), MORSE.into());
+        change(&mut settings);
+        board.apply_settings(settings);
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.new_field();
+        board.set_surrounding("", 0, 0, 0);
+        board
+    }
+
+    fn press(board: &mut Board, action: Action, now: u64) {
+        let rect = board.placement().unwrap().keys.iter().find(|placed| placed.key.action == action).unwrap().rect;
+        board.down(0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, now);
+    }
+
+    fn tap(board: &mut Board, action: Action, now: u64) {
+        press(board, action, now);
+        board.up(0, now);
+    }
+
+    /// Keys a code: '.' dot, '-' dash, 100 ms apart from `now`.
+    fn key(board: &mut Board, code: &str, now: &mut u64) {
+        for c in code.chars() {
+            *now += 100;
+            tap(board, if c == '.' { Action::MorseDot } else { Action::MorseDash }, *now);
+        }
+    }
+
+    /// Lets the clock run to `now`, as the backend does at each deadline.
+    fn run(board: &mut Board, now: u64) {
+        while let Some(at) = board.deadline().filter(|at| *at <= now) {
+            board.tick(at);
+        }
+        board.tick(now);
+    }
+
+    fn text(board: &mut Board) -> String {
+        board.engine.known_text_before_cursor().to_string()
+    }
+
+    #[test]
+    fn the_morse_layout_has_a_big_dot_and_dash() {
+        let b = board(|_| {});
+        let keys = &b.placement().unwrap().keys;
+        assert_eq!(keys[0].key.action, Action::MorseDot);
+        assert_eq!(keys[1].key.action, Action::MorseDash);
+        assert_eq!(keys[2].key.action, Action::Backspace);
+        assert_eq!(keys.len(), 3 + 6, "and the bottom row");
+        assert_eq!(b.engine.language(), "en", "the words are still English");
+    }
+
+    #[test]
+    fn a_pause_sends_the_sign_and_the_strip_shows_what_it_can_become() {
+        let mut b = board(|_| {});
+        let mut now = 1000;
+        key(&mut b, ".-", &mut now);
+        let chips = b.chips();
+        let first = chips[0].morse.as_ref().unwrap();
+        assert!(first.now);
+        assert_eq!(first.keyed, "\u{2022}\u{2014}");
+        assert_eq!(first.label, "A", "Shift is on at the start");
+        assert_eq!(chips.len(), 1 + 8);
+        assert_eq!(chips[1].text, "r");
+        assert_eq!(chips[1].morse.as_ref().unwrap().rest, "\u{2022}");
+        assert!(b.tools().is_empty(), "no toolbar beside the code");
+        assert_eq!(b.deadline(), Some(now + 800));
+        run(&mut b, now + 799);
+        assert_eq!(text(&mut b), "");
+        run(&mut b, now + 800);
+        assert_eq!(text(&mut b), "A");
+        assert!(b.chips().iter().all(|chip| chip.morse.is_none()));
+        // A code that is no sign types nothing.
+        now += 1000;
+        key(&mut b, "........", &mut now);
+        key(&mut b, "-", &mut now); // longer than any sign: ignored
+        assert_eq!(b.chips()[0].morse.as_ref().unwrap().label, "?");
+        run(&mut b, now + 800);
+        assert_eq!(text(&mut b), "A");
+    }
+
+    #[test]
+    fn space_backspace_and_the_strip_send_or_take_back() {
+        let mut b = board(|s| s.morse_character_timeout = 0);
+        let mut now = 1000;
+        key(&mut b, "....", &mut now);
+        assert_eq!(b.deadline(), None, "\"Never\": only Space sends");
+        tap(&mut b, Action::Space, now + 100);
+        assert_eq!(text(&mut b), "H", "Space sends the sign and types no space");
+        key(&mut b, "..", &mut now);
+        tap(&mut b, Action::Backspace, now + 100);
+        assert_eq!(b.chips()[0].morse.as_ref().unwrap().label, "e", "Backspace takes back a dot");
+        tap(&mut b, Action::Backspace, now + 200);
+        assert!(b.chips().iter().all(|chip| chip.morse.is_none()));
+        assert_eq!(text(&mut b), "H", "nothing of the text was deleted");
+        // Tapping a sign the code can become types that sign.
+        key(&mut b, ".", &mut now);
+        let i = b.chips().iter().find(|chip| chip.text == "i").unwrap().rect;
+        b.down(0, i.x + i.w / 2.0, i.y + i.h / 2.0, now + 300);
+        b.up(0, now + 300);
+        assert_eq!(text(&mut b), "Hi");
+        // Another key types what was keyed first.
+        key(&mut b, "-", &mut now);
+        tap(&mut b, Action::Text(".".into()), now + 400);
+        assert!(text(&mut b).starts_with("Hit"), "{}", text(&mut b));
+    }
+
+    #[test]
+    fn the_word_timeout_ends_the_word_and_german_ch_is_two_letters() {
+        let mut b = board(|s| {
+            s.enabled_languages = vec!["de".into()];
+            s.language = "de".into();
+            s.layout_variants.insert("de".into(), MORSE.into());
+            s.morse_word_timeout = 1000;
+        });
+        let mut now = 1000;
+        key(&mut b, "----", &mut now);
+        run(&mut b, now + 800);
+        assert_eq!(b.engine.current_word(), "Ch");
+        assert_eq!(b.deadline(), Some(now + 800 + 1000));
+        run(&mut b, now + 1800);
+        assert_eq!(b.engine.current_word(), "", "the pause ended the word");
+        assert!(text(&mut b).starts_with("Ch"));
+    }
+
+    #[test]
+    fn a_held_key_repeats_only_with_key_repeat() {
+        let mut b = board(|_| {});
+        press(&mut b, Action::MorseDash, 1000);
+        run(&mut b, 2000);
+        b.up(0, 2000);
+        assert_eq!(b.chips()[0].morse.as_ref().unwrap().keyed, "\u{2014}", "without repeat: once, on release");
+        let mut b = board(|s| s.morse_key_repeat = true);
+        press(&mut b, Action::MorseDot, 1000);
+        let long = 1000 + u64::from(b.settings().long_press_delay);
+        run(&mut b, long + 2 * MORSE_REPEAT_MS);
+        b.up(0, long + 2 * MORSE_REPEAT_MS);
+        assert_eq!(b.chips()[0].morse.as_ref().unwrap().keyed, "\u{2022}".repeat(3));
+    }
+
+    #[test]
+    fn the_settings_list_the_morse_options() {
+        let mut b = board(|_| {});
+        b.open_settings();
+        let screen = b.settings_screen().unwrap();
+        let row = |item| screen.rows.iter().find(|row| row.kind == settings_screen::RowKind::Setting(item)).map(|row| row.value.clone());
+        assert_eq!(row(settings_screen::Item::LetterLayout), Some(settings_screen::Value::Button("Morse code".into())));
+        assert_eq!(row(settings_screen::Item::MorseCharacterTimeout), Some(settings_screen::Value::Button("0.8 s".into())));
+        assert_eq!(row(settings_screen::Item::MorseWordTimeout), Some(settings_screen::Value::Button("Off".into())));
+        let mut settings = b.settings().clone();
+        settings_screen::activate(&mut settings, &b.model, settings_screen::Item::MorseCharacterTimeout, settings_screen::Side::Plus);
+        assert_eq!(settings.morse_character_timeout, 1200);
+        settings_screen::activate(&mut settings, &b.model, settings_screen::Item::LetterLayout, settings_screen::Side::Plus);
+        assert!(!settings.layout_variants.contains_key("en"), "Morse is the last layout: back to QWERTY");
     }
 }

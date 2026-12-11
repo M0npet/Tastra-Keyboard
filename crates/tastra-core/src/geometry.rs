@@ -106,7 +106,9 @@ pub struct Placement {
 impl Placement {
     pub fn new(layout: &Layout, width: u32, metrics: Metrics) -> Self {
         let m = metrics;
-        let rows = layout.rows.len().max(1) as f32;
+        // How many rows high each row is (the Morse keys stand three high).
+        let spans: Vec<f32> = layout.rows.iter().map(|row| row.iter().map(|k| k.rows).max().unwrap_or(1).max(1) as f32).collect();
+        let rows = spans.iter().sum::<f32>().max(1.0);
         // The height of `height_rows` rows, shared by the rows there are.
         let slots = (layout.height_rows as f32).max(rows);
         let keys_height = slots * m.key_height + (slots - 1.0) * m.key_gap;
@@ -127,14 +129,15 @@ impl Placement {
         let unit = (content + m.key_gap) / layout.columns().max(1.0);
 
         let mut keys = Vec::with_capacity(layout.rows.iter().map(Vec::len).sum());
-        for (index, row) in layout.rows.iter().enumerate() {
+        let mut y = top;
+        for (row, span) in layout.rows.iter().zip(&spans) {
             let row_units: f32 = row.iter().map(|k| k.weight).sum();
             let mut x = left + (content + m.key_gap - row_units * unit) / 2.0;
-            let y = top + index as f32 * (key_height + m.key_gap);
+            let row_height = span * key_height + (span - 1.0) * m.key_gap;
             let mid = left + content / 2.0;
             for key in row {
                 let w = key.weight * unit - m.key_gap;
-                let mut rect = Rect { x, y, w, h: key_height };
+                let mut rect = Rect { x, y, w, h: row_height };
                 if gap > 0.0 {
                     if key.action == Action::Space {
                         // The space bar spans the gap, for both thumbs.
@@ -149,6 +152,7 @@ impl Placement {
                 keys.push(PlacedKey { key: key.clone(), rect });
                 x += key.weight * unit;
             }
+            y += row_height + m.key_gap;
         }
         Placement { keys, width, height: height.ceil() as u32, metrics }
     }
@@ -156,7 +160,7 @@ impl Placement {
     /// The key a touch at this point means: the nearest one, so the gaps
     /// between keys and the panel's edges are not dead.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        let reach = self.keys.first().map_or(self.metrics.key_height, |key| key.rect.h) / 2.0;
+        let reach = self.keys.iter().map(|key| key.rect.h).reduce(f32::min).unwrap_or(self.metrics.key_height) / 2.0;
         self.keys
             .iter()
             .map(|key| key.rect.distance(x, y))
@@ -240,5 +244,25 @@ mod tests {
         let symbols = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE);
         assert_eq!(symbols.height, numbers.height, "the same height on the symbol page");
         assert!(symbols.keys[0].rect.h > 58.0);
+    }
+
+    #[test]
+    fn the_morse_keys_stand_three_rows_high() {
+        let mut model = crate::model::Model::default();
+        let plain = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE);
+        model.set_variant("en", crate::model::MORSE);
+        let p = Placement::new(&model.layout(), 1707, Metrics::LANDSCAPE);
+        assert_eq!(p.height, plain.height, "the panel keeps its height");
+        let dot = p.keys[0].rect;
+        assert_eq!(p.keys[0].key.action, Action::MorseDot);
+        assert!((dot.h - (3.0 * 58.0 + 2.0 * 7.0)).abs() < 0.01);
+        let space = p.keys.iter().find(|k| k.key.action == Action::Space).unwrap().rect;
+        let plain_space = plain.keys.iter().find(|k| k.key.action == Action::Space).unwrap().rect;
+        assert_eq!(space, plain_space, "the bottom row stays where it was");
+        let backspace = p.keys[2].rect;
+        assert!((backspace.x + backspace.w - plain.keys[9].rect.x - plain.keys[9].rect.w).abs() < 0.01);
+        // A touch on the big key, far from its middle, is still that key.
+        assert_eq!(p.hit(dot.x + 4.0, dot.y + 4.0), Some(0));
+        assert_eq!(p.hit(dot.x + dot.w / 2.0, dot.y + dot.h - 2.0), Some(0));
     }
 }

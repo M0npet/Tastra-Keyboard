@@ -202,6 +202,10 @@ impl Renderer {
         self.tools(pixmap, board, scale);
         for (index, chip) in board.chips().iter().enumerate() {
             let r = chip.rect;
+            if let Some(morse) = &chip.morse {
+                self.morse_chip(pixmap, r, morse, size, scale);
+                continue;
+            }
             if chip.clipboard {
                 self.clipboard_chip(pixmap, chip, index == 0, size, scale);
                 continue;
@@ -235,6 +239,55 @@ impl Renderer {
                     pixmap.fill_rect(line, &paint(self.theme.special_key), to_pixels, None);
                 }
             }
+        }
+    }
+
+    /// A chip of the Morse strip (the Qt version's): the keyed code and its
+    /// sign in a ringed pill; a sign it can become with the part keyed
+    /// dimmed, so that what is left to key stands out.
+    fn morse_chip(
+        &self,
+        pixmap: &mut PixmapMut,
+        r: tastra_core::geometry::Rect,
+        morse: &tastra_core::board::MorseChip,
+        size: f32,
+        scale: f32,
+    ) {
+        let Some(font) = &self.font else { return };
+        let to_pixels = Transform::from_scale(scale, scale);
+        let cy = r.y + r.h / 2.0;
+        if morse.now {
+            if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, r.h / 2.0) {
+                pixmap.fill_path(&shape, &paint(self.theme.key), FillRule::Winding, to_pixels, None);
+            }
+            if let Some(ring) = ring(r.x, r.y, r.w, r.h, r.h / 2.0, 1.0) {
+                pixmap.fill_path(&ring, &paint(self.theme.accent), FillRule::EvenOdd, to_pixels, None);
+            }
+            let text = format!("{}   {}", morse.keyed, morse.label);
+            return self.text_at(pixmap, &text, size, r.x + r.w / 2.0, cy, r.w - 20.0, true, self.theme.text, scale);
+        }
+        // Three pieces side by side, centred together, made smaller to fit.
+        let pieces = [
+            (morse.label.as_str(), self.theme.text),
+            (morse.keyed.as_str(), self.theme.secondary_text),
+            (morse.rest.as_str(), self.theme.text),
+        ];
+        let gap = size * 0.3;
+        let width = |size: f32| -> f32 {
+            pieces.iter().filter_map(|(text, _)| font.text(text, size, 0.0, cy)).map(|path| path.bounds().width()).sum::<f32>() + gap
+        };
+        let room = r.w - 8.0;
+        let size = match width(size) {
+            w if w > room && w > 0.0 => size * room / w,
+            _ => size,
+        };
+        let mut x = r.x + (r.w - width(size)) / 2.0;
+        for (at, (text, ink)) in pieces.into_iter().enumerate() {
+            let Some(outline) = font.text(text, size, 0.0, cy) else { continue };
+            let bounds = outline.bounds();
+            let place = Transform::from_translate(x - bounds.left(), 0.0).post_concat(to_pixels);
+            pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, place, None);
+            x += bounds.width() + if at == 0 { gap } else { 0.0 };
         }
     }
 
@@ -310,7 +363,7 @@ impl Renderer {
             (Action::Enter, false) => (theme.accent, theme.background),
             (Action::Enter, true) => (theme.accent_pressed, theme.background),
             (_, true) => (theme.pressed, theme.text),
-            (Action::Text(_) | Action::Space, false) => (theme.key, theme.text),
+            (Action::Text(_) | Action::Space | Action::MorseDot | Action::MorseDash, false) => (theme.key, theme.text),
             (_, false) => (theme.special_key, theme.text),
         };
         let to_pixels = Transform::from_scale(scale, scale);
@@ -341,6 +394,7 @@ impl Renderer {
             Action::Space => self.text(pixmap, label, metrics.font_size * 0.6, (cx, cy), theme.secondary_text, to_pixels),
             Action::Symbols | Action::SymbolPage => self.text(pixmap, label, metrics.font_size * 0.7, (cx, cy), ink, to_pixels),
             Action::Emoji(_) | Action::EmojiPanel => self.text(pixmap, label, metrics.font_size * 0.9, (cx, cy), ink, to_pixels),
+            Action::MorseDot | Action::MorseDash => self.text(pixmap, label, metrics.font_size * 2.4, (cx, cy), ink, to_pixels),
             Action::Shift | Action::Backspace | Action::Enter | Action::Language => {
                 // Icons are drawn in a box of ±0.5 around the key's centre.
                 let size = metrics.font_size * 1.05;

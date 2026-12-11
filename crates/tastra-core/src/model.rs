@@ -21,6 +21,9 @@ pub enum Action {
     Emoji(String),
     /// Opens the emoji panel.
     EmojiPanel,
+    /// The Morse layout's dot and dash.
+    MorseDot,
+    MorseDash,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +35,8 @@ pub struct Key {
     pub label: String,
     /// The first long-press choice, shown small in the corner.
     pub hint: Option<String>,
+    /// How many rows high the key is (the Morse keys stand three high).
+    pub rows: usize,
 }
 
 /// How the keys sit on the panel (Gboard's one-handed and split modes).
@@ -140,6 +145,9 @@ pub const LANGUAGES: [Language; 10] = [
     },
 ];
 
+/// The id of the Morse code layout.
+pub const MORSE: &str = "morse";
+
 /// Gboard "Select a layout": other letter layouts of a language
 /// (code, layout, its three rows).
 const VARIANTS: [(&str, &str, [&str; 3]); 6] = [
@@ -247,6 +255,10 @@ impl Model {
         self.variants.retain(|(c, _)| *c != code);
         if let Some((c, v, _)) = VARIANTS.iter().find(|(c, v, _)| *c == code && *v == variant) {
             self.variants.push((c, v));
+        } else if variant == MORSE {
+            if let Some(language) = Language::by_code(code) {
+                self.variants.push((language.code, MORSE));
+            }
         }
     }
 
@@ -270,7 +282,16 @@ impl Model {
             };
             all.push((v, name));
         }
+        // Gboard's Morse code layout (English US there; every language
+        // here, with its letters). Its rows are the first layout's, for the
+        // lexicon; the keyboard shows the dot and dash keys instead.
+        all.push((MORSE, "Morse"));
         all
+    }
+
+    /// The current language is keyed in Morse code (letters, not symbols).
+    pub fn morse(&self) -> bool {
+        self.symbols.is_none() && self.variant(self.language().code) == MORSE
     }
 
     /// The layout chosen for a language (its id).
@@ -453,8 +474,9 @@ impl Model {
             label: self.cased(&text),
             action: Action::Text(text),
             weight: 1.0,
+            rows: 1,
         };
-        let key = |action: Action, weight: f32, label: &str| Key { action, weight, label: label.to_string(), hint: None };
+        let key = |action: Action, weight: f32, label: &str| Key { action, weight, label: label.to_string(), hint: None, rows: 1 };
 
         let (first, second, third, left): (Vec<Key>, Vec<Key>, Vec<Key>, Key) = match self.symbols {
             None => {
@@ -496,7 +518,23 @@ impl Model {
         bottom.push(key(Action::Space, space, self.language().label));
         bottom.push(period);
         bottom.push(key(Action::Enter, 1.5, ""));
-        let mut rows = vec![first, second, third_row, bottom];
+        let mut rows = if self.morse() {
+            // Gboard's Morse layout: a big dot and dash, Backspace beside
+            // them, three rows high; the bottom row stays (Space sends).
+            let side = 1.5;
+            let half = (columns - side) / 2.0;
+            let tall = |action: Action, weight: f32, label: &str| Key { rows: 3, ..key(action, weight, label) };
+            vec![
+                vec![
+                    tall(Action::MorseDot, half, "\u{2022}"),
+                    tall(Action::MorseDash, half, "\u{2014}"),
+                    tall(Action::Backspace, side, ""),
+                ],
+                bottom,
+            ]
+        } else {
+            vec![first, second, third_row, bottom]
+        };
         if self.number_row && self.symbols.is_none() {
             rows.insert(0, "1234567890".chars().map(|c| text_key(c.to_string(), false)).collect());
         }

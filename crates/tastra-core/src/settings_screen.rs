@@ -7,7 +7,7 @@
 
 use crate::geometry::Rect;
 use crate::i18n::{self, Texts, UI_LANGUAGES};
-use crate::model::{Language, Model};
+use crate::model::{Language, Model, MORSE};
 use crate::settings::{Settings, LAYOUT_MODES, LONG_PRESS_STEPS, THEMES, THEME_COLORS, THEME_GRADIENTS};
 
 /// What a row of the list changes.
@@ -44,6 +44,9 @@ pub enum Item {
     EmojiSuggestions,
     GlideTrail,
     ClipboardHistory,
+    MorseCharacterTimeout,
+    MorseWordTimeout,
+    MorseKeyRepeat,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -198,6 +201,7 @@ impl SettingsScreen {
         let variants = Model::variants_of(current.code);
         let chosen = model.variant(current.code);
         let name = variants.iter().find(|(id, _)| *id == chosen).map_or("", |(_, name)| name);
+        let name = if chosen == MORSE { t.tr("Morse code") } else { name };
         setting(
             &mut rows,
             &mut y,
@@ -206,6 +210,29 @@ impl SettingsScreen {
             Value::Button(name.into()),
             variants.len() < 2,
         );
+        if chosen == MORSE {
+            // Gboard's Morse settings: how long a pause sends the keyed
+            // sign, and ends the word.
+            let seconds = |ms: u32, zero: &str| {
+                if ms == 0 {
+                    t.tr(zero).to_string()
+                } else {
+                    t.tr1("%1 s", &format!("{:.1}", f64::from(ms) / 1000.0))
+                }
+            };
+            let character = seconds(settings.morse_character_timeout, "Never");
+            let word = seconds(settings.morse_word_timeout, "Off");
+            setting(
+                &mut rows,
+                &mut y,
+                Item::MorseCharacterTimeout,
+                t.tr("Morse: character timeout").into(),
+                Value::Button(character),
+                false,
+            );
+            setting(&mut rows, &mut y, Item::MorseWordTimeout, t.tr("Morse: word timeout").into(), Value::Button(word), false);
+            setting(&mut rows, &mut y, Item::MorseKeyRepeat, t.tr("Morse: key repeat").into(), on_off(t, settings.morse_key_repeat), false);
+        }
 
         let shown = i18n::language_name(t.code());
         let interface = if settings.ui_language == "system" { t.tr1("System (%1)", shown) } else { shown.to_string() };
@@ -473,6 +500,17 @@ pub fn activate(settings: &mut Settings, model: &Model, item: Item, side: Side) 
         Item::DoubleSpacePeriod => flip(&mut settings.double_space_period),
         Item::AutoSpace => flip(&mut settings.auto_space_after_punctuation),
         Item::Glide => flip(&mut settings.glide),
+        Item::MorseCharacterTimeout => {
+            const STEPS: [u32; 5] = [500, 800, 1200, 2000, 0];
+            let at = STEPS.iter().position(|step| *step == settings.morse_character_timeout);
+            settings.morse_character_timeout = STEPS[at.map_or(1, |at| (at + 1) % STEPS.len())];
+        }
+        Item::MorseWordTimeout => {
+            const STEPS: [u32; 4] = [0, 1000, 2000, 3000];
+            let at = STEPS.iter().position(|step| *step == settings.morse_word_timeout);
+            settings.morse_word_timeout = STEPS[at.map_or(0, |at| (at + 1) % STEPS.len())];
+        }
+        Item::MorseKeyRepeat => flip(&mut settings.morse_key_repeat),
         Item::Learning => flip(&mut settings.learning),
         Item::ClearLearning => return true,
         Item::Composition => flip(&mut settings.composition),

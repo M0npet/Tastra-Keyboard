@@ -144,8 +144,14 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   otherwise a character a step).
 - Shortcuts from `~/.config/tastra/shortcuts.txt` (the Qt version's file):
   the expansion comes first in the strip.
+- Morse code layout (Gboard's; every language with its letters, the Qt
+  version's tables): a big dot and dash three rows high, the strip shows
+  the code with its sign and the signs it can still become (tap one to
+  type it); a pause (character timeout), Space or any other key sends the
+  sign, Backspace takes back a dot or dash; word timeout and key repeat in
+  the settings.
 
-Not yet: a photo behind the keys, voice, Morse, sounds, adding words and
+Not yet: a photo behind the keys, voice, sounds, adding words and
 shortcuts on the keyboard and the personal dictionary as a list, key
 popups, resize.
 

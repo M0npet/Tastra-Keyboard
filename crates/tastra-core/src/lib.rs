@@ -17,6 +17,7 @@ pub mod hunspell;
 pub mod i18n;
 pub mod lexicon;
 pub mod model;
+pub mod morse;
 pub mod qtsettings;
 pub mod reveal;
 pub mod settings;

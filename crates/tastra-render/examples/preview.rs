@@ -8,7 +8,7 @@
 //! `emoji` (the panel), `emoji-tones`, `emoji-search`, `emoji-row` (the row,
 //! the emoji key and an emoji suggested for "pizza"), `editing` (the text-editing
 //! panel), `image-chip` (a fresh `$CLIP_PNG` in the strip), `toolbar` (every
-//! toolbar button); `typing` shows ••• after the words. Emoji from
+//! toolbar button), `morse` (the Morse layout with "•—" keyed); `typing` shows ••• after the words. Emoji from
 //! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
 
 use std::time::Instant;
@@ -123,6 +123,14 @@ fn main() {
                 toolbar_items: Some(["clipboard", "emoji", "text-editing", "one-handed", "settings"].map(String::from).to_vec()),
                 ..board.settings().clone()
             });
+        }
+        "morse" => {
+            let mut settings = board.settings().clone();
+            settings.layout_variants.insert("en".into(), "morse".into());
+            board.apply_settings(settings);
+            for key in [Action::MorseDot, Action::MorseDash] {
+                tap(&mut board, key);
+            }
         }
         "emoji-row" => {
             for key in ["p", "i", "z", "z", "a"] {
