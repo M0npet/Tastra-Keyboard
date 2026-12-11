@@ -68,7 +68,7 @@ enum Job {
 }
 
 /// Written to a temporary file first: a crash never leaves half a file.
-fn write(file: &PathBuf, text: &str) {
+pub(super) fn write(file: &PathBuf, text: &str) {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

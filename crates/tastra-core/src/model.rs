@@ -162,12 +162,24 @@ pub struct Model {
     pub shift: Shift,
     /// The symbol page shown, if any: 0 "?123", 1 "=\<".
     symbols: Option<u8>,
+    /// The globe key is there (settings); without it Space is wider.
+    pub show_language_key: bool,
+    /// Letters show their long-press symbol in the corner (settings).
+    pub symbol_hints: bool,
 }
 
 impl Default for Model {
     fn default() -> Self {
         // The first four are on until a choice is made, as in the Qt version.
-        Model { languages: LANGUAGES[..4].iter().collect(), current: 0, variants: Vec::new(), shift: Shift::Lower, symbols: None }
+        Model {
+            languages: LANGUAGES[..4].iter().collect(),
+            current: 0,
+            variants: Vec::new(),
+            shift: Shift::Lower,
+            symbols: None,
+            show_language_key: true,
+            symbol_hints: true,
+        }
     }
 }
 
@@ -193,6 +205,34 @@ impl Model {
         if let Some((c, v, _)) = VARIANTS.iter().find(|(c, v, _)| *c == code && *v == variant) {
             self.variants.push((c, v));
         }
+    }
+
+    /// A language's letter layouts: (id, name), the first is its own.
+    pub fn variants_of(code: &str) -> Vec<(&'static str, &'static str)> {
+        let first = match code {
+            "de" => ("qwertz", "QWERTZ"),
+            "ru" | "uk" => ("jcuken", "ЙЦУКЕН"),
+            "fr" => ("azerty", "AZERTY"),
+            _ => ("qwerty", "QWERTY"),
+        };
+        let mut all = vec![first];
+        for (_, v, _) in VARIANTS.iter().filter(|(c, _, _)| *c == code) {
+            let name = match *v {
+                "qwertz" => "QWERTZ",
+                "azerty" => "AZERTY",
+                "qwerty" => "QWERTY",
+                "dvorak" => "Dvorak",
+                "colemak" => "Colemak",
+                other => other,
+            };
+            all.push((v, name));
+        }
+        all
+    }
+
+    /// The layout chosen for a language (its id).
+    pub fn variant(&self, code: &str) -> &'static str {
+        self.variants.iter().find(|(c, _)| *c == code).map_or_else(|| Self::variants_of(code)[0].0, |(_, v)| v)
     }
 
     /// Goes to the language at this place among the enabled ones.
@@ -366,7 +406,7 @@ impl Model {
     /// The keys to show now.
     pub fn layout(&self) -> Layout {
         let text_key = |text: String, hint: bool| Key {
-            hint: if hint { self.alternates(&text).into_iter().next() } else { None },
+            hint: if hint && self.symbol_hints { self.alternates(&text).into_iter().next() } else { None },
             label: self.cased(&text),
             action: Action::Text(text),
             weight: 1.0,
@@ -400,14 +440,15 @@ impl Model {
         period.hint = None;
         comma.label = ",".into();
         period.label = ".".into();
-        let bottom = vec![
-            key(Action::Symbols, 1.5, if self.symbols.is_some() { "ABC" } else { "?123" }),
-            comma,
-            key(Action::Language, 1.0, ""),
-            key(Action::Space, columns - 6.0, self.language().label),
-            period,
-            key(Action::Enter, 1.5, ""),
-        ];
+        // A hidden globe leaves its room to Space.
+        let globe = self.show_language_key;
+        let mut bottom = vec![key(Action::Symbols, 1.5, if self.symbols.is_some() { "ABC" } else { "?123" }), comma];
+        if globe {
+            bottom.push(key(Action::Language, 1.0, ""));
+        }
+        bottom.push(key(Action::Space, columns - if globe { 6.0 } else { 5.0 }, self.language().label));
+        bottom.push(period);
+        bottom.push(key(Action::Enter, 1.5, ""));
         Layout { rows: vec![first, second, third_row, bottom] }
     }
 }

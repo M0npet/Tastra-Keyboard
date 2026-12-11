@@ -2,14 +2,16 @@
 
 //! Draws the keyboard to a PNG and times it:
 //! `cargo run --release -p tastra-render --example preview -- out.png [width] [scale] [state]`
-//! where state is `en`, `ru`, `symbols`, `popup` or `typing` (a word being typed).
+//! where state is `en`, `ru`, `symbols`, `popup`, `typing` (a word being typed),
+//! `settings`, `settings-theme` (scrolled to the theme), `light`, `teal` or `ocean`.
 
 use std::time::Instant;
 
 use tastra_core::board::Board;
 use tastra_core::geometry::Metrics;
 use tastra_core::model::Action;
-use tastra_render::{Canvas, Font, Renderer};
+use tastra_core::settings::Settings;
+use tastra_render::{Canvas, Font, Palette, Renderer};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -52,10 +54,37 @@ fn main() {
             let popup = board.popup().unwrap().clone();
             board.moved(0, popup.rect.x + popup.cell * 3.5, y, 1100);
         }
+        "settings" | "settings-theme" => {
+            let gear = board.gear().unwrap();
+            board.down(0, gear.x + 5.0, gear.y + 5.0, 0);
+            board.up(0, 0);
+            if state == "settings-theme" {
+                let screen = board.settings_screen().unwrap();
+                let theme = screen.rows.iter().find(|row| row.label == "Theme").unwrap().y;
+                let y = screen.view.y + screen.view.h - 5.0;
+                board.down(0, 400.0, y, 0);
+                board.moved(0, 400.0, y - theme + 20.0, 10);
+                board.up(0, 20);
+            }
+        }
         _ => {}
     }
+    let mut settings = Settings::default();
+    match state.as_str() {
+        "light" => settings.theme = "light".into(),
+        "teal" => {
+            settings.theme = "dark".into();
+            settings.theme_color = "#00897b".into();
+        }
+        "ocean" => {
+            settings.theme = "dark".into();
+            settings.theme_gradient = "ocean".into();
+        }
+        _ => settings.theme = "dark".into(),
+    }
 
-    let renderer = Renderer::new(Font::system());
+    let mut renderer = Renderer::new(Font::system());
+    renderer.set_palette(Palette::from_settings(&settings, false));
     let placement = board.placement().unwrap();
     let px = |logical: u32| (logical as f32 * scale).round() as u32;
     let mut canvas = Canvas::new(px(placement.width), px(placement.height));

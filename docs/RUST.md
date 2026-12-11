@@ -9,7 +9,7 @@ that the data in `data/` and the Qt tests can be carried over.
 
 | Crate | What it is |
 | --- | --- |
-| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`), `glide` (path geometry), `hunspell` (libhunspell, loaded with `dlopen`), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no crates. |
+| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `settings` (the file; `qtsettings` reads the Qt version's), `settings_screen`, `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`), `glide` (path geometry), `hunspell` (libhunspell, loaded with `dlopen`), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no crates. |
 | `crates/tastra-render` | Draws the keyboard on the CPU with tiny-skia, straight into the `wl_shm` pixel format. Letters are glyph outlines from the system font (ttf-parser). |
 | `crates/tastra-wayland` | The program `tastra`. One module per kind of compositor: `kwin` (`zwp_input_method_v1` + `zwp_input_panel_v1`). wlroots (`layer-shell` + `input-method-v2`) comes next. |
 
@@ -82,10 +82,26 @@ dictionaries): typos from noisy taps corrected 91.8-93.7 %, wrongly
 0.35-0.64 %; two words without the space split in 96-98 % (German 67 %);
 of 2700 valid words per language none changed; glides read 87.1 %.
 
-Not yet: the gesture trail, moving what the Qt version learned over,
-emoji, clipboard, editing panel,
-voice, settings and their storage (languages, layouts, themes), split and
-one-handed layouts, Morse, sounds, interface translations.
+- Settings (`settings`, `settings_screen`): kept in
+  `~/.config/tastra/settings.conf` (`key = value`, the Qt version's keys).
+  The gear at the left of the strip opens them over the keys (scrolled with
+  a finger, the arrow closes): languages on and off, the letter layout,
+  the globe key, key hints, long-press delay, key size, the slide, theme
+  (system / light / dark / AMOLED, from Plasma's colours for "system"),
+  theme colour, gradient, key borders, suggestions, next word, phrases,
+  block offensive words, autocorrect, auto-capitalization, double-space
+  period, auto-space after punctuation, glide typing, learning (and
+  clearing it), underlining the word being typed. The language chosen with
+  the globe is kept.
+- The first start takes over the Qt version's settings
+  (`~/.config/tastra/tastra.conf`, or V3 Keyboard's) and what it learned
+  (`learning/<lang>/…`, `dictionary/<lang>` in that file, merged into
+  `learned/<lang>.tsv`). The Qt file is only read; after that the two
+  versions keep their own settings.
+
+Not yet: the gesture trail, a photo behind the keys, emoji, clipboard,
+editing panel, voice, split and one-handed layouts, number and emoji rows,
+Morse, sounds, interface translations (the settings are in English).
 
 ## How it stays light
 

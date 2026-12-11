@@ -47,6 +47,17 @@ impl Metrics {
         popup_height: 54.0,
     };
 
+    /// Keys made taller or lower by the "Key size" setting (0.75–1.40),
+    /// as the Qt version scales them.
+    pub fn scaled(mut self, scale: f32) -> Metrics {
+        let scale = scale.clamp(0.75, 1.40);
+        self.key_height *= scale;
+        self.font_size *= scale.clamp(0.92, 1.12);
+        self.popup_height *= scale;
+        self.key_radius *= scale.clamp(0.95, 1.08);
+        self
+    }
+
     pub fn for_screen(width: u32, height: u32) -> Metrics {
         if height > width {
             Self::PORTRAIT

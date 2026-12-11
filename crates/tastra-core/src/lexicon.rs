@@ -1759,3 +1759,83 @@ fn release_freed_memory() {
 
 #[cfg(test)]
 mod tests;
+
+/// Brings what the Qt version learned (`learning/<lang>/…` and
+/// `dictionary/<lang>` of its settings file) into `<dir>/<lang>.tsv`, merged
+/// with what is there already (the higher count wins). Returns the
+/// languages written. Counts of the oldest format (schema 1, every commit
+/// counted, typos included) are capped below promotion and known typos are
+/// dropped, as the Qt version itself did when it read them.
+pub fn import_qt_learning(dir: &std::path::Path, entries: &[(String, crate::qtsettings::Value)]) -> Vec<String> {
+    let mut languages: Vec<&str> = Vec::new();
+    for (key, _) in entries {
+        let code = key.strip_prefix("learning/").or_else(|| key.strip_prefix("dictionary/")).and_then(|rest| rest.split('/').next());
+        if let Some(code) = code.filter(|code| LANGUAGES.iter().any(|language| language.code == *code)) {
+            if !languages.contains(&code) {
+                languages.push(code);
+            }
+        }
+    }
+    let value = |key: String| entries.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+    let mut written = Vec::new();
+    for code in languages {
+        let file = dir.join(format!("{code}.tsv"));
+        let existing = std::fs::read_to_string(&file).map(|text| store::parse(&text)).unwrap_or_default();
+        let mut words: HashMap<String, u32> = HashMap::new();
+        let mut pairs: HashMap<String, HashMap<String, u32>> = HashMap::new();
+        let mut forgotten: HashSet<String> = existing.forgotten.into_iter().collect();
+        let mut user_words: HashMap<String, String> = HashMap::new();
+        for (word, count) in existing.words {
+            words.insert(word, count);
+        }
+        for (previous, word, count) in existing.pairs {
+            pairs.entry(previous).or_default().insert(word, count);
+        }
+        for word in existing.user_words {
+            user_words.insert(Lexicon::normalize(&word), word);
+        }
+
+        let legacy = value(format!("learning/{code}/schema")).and_then(|v| v.text()?.parse::<u32>().ok()).unwrap_or(1) < 2;
+        let typos = language_info(code).typos;
+        let clamp = |count: i64| count.clamp(0, 1000) as u32;
+        for (word, count) in value(format!("learning/{code}/words")).map(|v| v.counts()).unwrap_or_default() {
+            let word = Lexicon::normalize(&word);
+            let mut count = clamp(count);
+            if legacy {
+                if typos.iter().any(|(typo, _)| *typo == word) {
+                    continue;
+                }
+                count = count.min(PROMOTION_COUNT - 1);
+            }
+            if !word.is_empty() && count > 0 {
+                let have = words.entry(word).or_default();
+                *have = (*have).max(count);
+            }
+        }
+        for (key, count) in value(format!("learning/{code}/bigrams")).map(|v| v.counts()).unwrap_or_default() {
+            let Some((previous, word)) = key.split_once('\u{1f}') else { continue };
+            let count = clamp(count);
+            if !previous.is_empty() && !word.is_empty() && count > 0 {
+                let have = pairs.entry(previous.to_string()).or_default().entry(word.to_string()).or_default();
+                *have = (*have).max(count);
+            }
+        }
+        if let Some(list) = value(format!("learning/{code}/forgotten")) {
+            forgotten.extend(list.list().into_iter().filter(|word| !word.is_empty()));
+        }
+        if let Some(list) = value(format!("dictionary/{code}")) {
+            for word in list.list() {
+                let key = Lexicon::normalize(&word);
+                if !key.is_empty() {
+                    user_words.entry(key).or_insert(word);
+                }
+            }
+        }
+        if words.is_empty() && pairs.is_empty() && forgotten.is_empty() && user_words.is_empty() {
+            continue;
+        }
+        store::write(&file, &store::format(&words, &pairs, &forgotten, &user_words));
+        written.push(code.to_string());
+    }
+    written
+}

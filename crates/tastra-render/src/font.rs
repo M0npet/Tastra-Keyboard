@@ -71,7 +71,11 @@ impl Font {
         let has = |font: &Loaded| {
             let face = font.face()?;
             let glyph = face.glyph_index(c)?;
-            // Colour fonts have glyphs without outlines.
+            // Colour fonts have glyphs without outlines; a space has none
+            // either, and only its advance counts.
+            if c.is_whitespace() {
+                return Some(glyph);
+            }
             face.outline_glyph(glyph, &mut Ignore).map(|_| glyph)
         };
         if let Some(found) = self.loaded.borrow().iter().enumerate().find_map(|(at, font)| has(font).map(|glyph| (at, glyph))) {

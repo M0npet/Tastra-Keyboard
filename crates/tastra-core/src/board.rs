@@ -13,14 +13,14 @@ pub use crate::engine::{Key, Op};
 use crate::geometry::{Metrics, Placement, Rect};
 use crate::glide::Point;
 use crate::lexicon::{Lexicon, Paths};
-use crate::model::{Action, Model, Shift};
+use crate::model::{Action, Model, Shift, LANGUAGES};
+use crate::settings::Settings;
+use crate::settings_screen::{self, Outcome, SettingsScreen};
 
 /// X11 keysyms, as `zwp_input_method_context_v1.keysym` wants them.
 pub const KEYSYM_BACKSPACE: u32 = 0xff08;
 pub const KEYSYM_RETURN: u32 = 0xff0d;
 
-/// How long a key is held before its choices open (the Qt version's default).
-pub const LONG_PRESS_MS: u64 = 300;
 /// Backspace held: every 75 ms, after twelve times every 40 ms.
 const REPEAT_MS: u64 = 75;
 const FAST_REPEAT_MS: u64 = 40;
@@ -33,6 +33,8 @@ pub enum Dirty {
     Nothing,
     Keys(Vec<usize>),
     All,
+    /// The panel's height changed (key size): lay out and draw it again.
+    Resize,
 }
 
 struct Held {
@@ -97,6 +99,16 @@ pub struct Board {
     last_tap: u64,
     /// Glide typing is off (settings).
     pub glide_disabled: bool,
+    /// The user's choices; change them with `apply_settings`.
+    settings: Settings,
+    /// The settings changed from the keyboard: the backend saves them.
+    settings_changed: bool,
+    /// The sizes of the screen, before the key size setting.
+    base_metrics: Option<Metrics>,
+    /// The settings screen, when open.
+    screen: Option<SettingsScreen>,
+    /// A finger on the gear that opens the settings.
+    held_gear: Option<i32>,
 }
 
 impl Board {
@@ -135,15 +147,163 @@ impl Board {
         self.engine.set_companion_languages(&companions);
     }
 
-    /// Lays the keys out for a panel of this width.
+    /// Lays the keys out for a panel of this width; `metrics` are the
+    /// screen's, the key size setting is applied here.
     pub fn resize(&mut self, width: u32, metrics: Metrics) {
-        let placement = Placement::new(&self.model.layout(), width, metrics);
+        self.base_metrics = Some(metrics);
+        let placement = Placement::new(&self.model.layout(), width, metrics.scaled(self.settings.key_scale));
         if self.placement.as_ref() != Some(&placement) {
             self.placement = Some(placement);
             self.cancel();
-            self.dirty = Dirty::All;
+            self.redraw_all();
             self.chips.clear();
             self.update_chips();
+            if self.screen.is_some() {
+                let scroll = self.screen.as_ref().map_or(0.0, |screen| screen.scroll);
+                self.open_settings();
+                let portrait = self.portrait();
+                if let Some(screen) = &mut self.screen {
+                    screen.scroll = scroll;
+                    screen.rebuild(&self.settings, &self.model, portrait);
+                }
+            }
+        }
+    }
+
+    /// The user's choices.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// The settings were changed on the keyboard since the last call.
+    pub fn take_settings_changed(&mut self) -> bool {
+        std::mem::take(&mut self.settings_changed)
+    }
+
+    /// Puts the settings into effect: languages and layouts, what the
+    /// engine and the lexicon do, the keys and their size.
+    pub fn apply_settings(&mut self, settings: Settings) {
+        let old_scale = self.settings.key_scale;
+        self.settings = settings;
+        let s = &self.settings;
+        let before = (self.model.languages().iter().map(|l| l.code).collect::<Vec<_>>(), self.model.language().code, self.model.layout());
+
+        self.model.set_languages(&s.languages());
+        for language in LANGUAGES.iter() {
+            self.model.set_variant(language.code, s.layout_variants.get(language.code).map_or("", String::as_str));
+        }
+        let current = self.model.languages().iter().position(|language| language.code == s.language);
+        if let Some(at) = current.filter(|at| self.model.language().code != self.model.languages()[*at].code) {
+            self.model.set_current_language(at);
+        }
+        self.model.show_language_key = s.show_language_key;
+        self.model.symbol_hints = s.symbol_hints;
+
+        let engine = &mut self.engine;
+        engine.suggestions_enabled = s.suggestions;
+        engine.next_word_suggestions = s.next_word_suggestions;
+        engine.phrase_suggestions = s.phrase_suggestions;
+        engine.autocorrect = s.autocorrect;
+        engine.learning = s.learning;
+        engine.auto_capitalization = s.auto_capitalization;
+        engine.double_space_period = s.double_space_period;
+        engine.auto_space_after_punctuation = s.auto_space_after_punctuation;
+        engine.set_composition_enabled(s.composition);
+        engine.lexicon.set_block_offensive(s.block_offensive);
+        self.glide_disabled = !s.glide;
+
+        let after = (self.model.languages().iter().map(|l| l.code).collect::<Vec<_>>(), self.model.language().code, self.model.layout());
+        if before.0 != after.0 || before.1 != after.1 || self.engine.language() != self.model.language().code {
+            self.language_changed();
+        } else if before.2 != after.2 {
+            // Another layout of the same language: the rows changed.
+            let rows = self.model.rows_of(self.model.language());
+            self.engine.set_keyboard_rows(&rows);
+        }
+        if (self.settings.key_scale - old_scale).abs() > 0.001 && self.placement.is_some() {
+            self.dirty = Dirty::Resize;
+        } else if before.2 != after.2 {
+            self.relayout();
+        }
+        if let Some(mut screen) = self.screen.take() {
+            screen.rebuild(&self.settings, &self.model, self.portrait());
+            self.screen = Some(screen);
+            self.redraw_all();
+        }
+        self.after_engine();
+    }
+
+    fn long_press_ms(&self) -> u64 {
+        u64::from(self.settings.long_press_delay)
+    }
+
+    fn portrait(&self) -> bool {
+        self.placement.as_ref().is_some_and(|p| p.metrics.content_width_ratio == Metrics::PORTRAIT.content_width_ratio)
+    }
+
+    /// The content column: left edge and width.
+    fn column(&self) -> Option<(f32, f32)> {
+        let placement = self.placement.as_ref()?;
+        let m = &placement.metrics;
+        let content = (placement.width as f32 * m.content_width_ratio).min(m.max_content_width);
+        Some(((placement.width as f32 - content) / 2.0, content))
+    }
+
+    /// The gear at the left of the strip that opens the settings (the
+    /// arrow back while they are open).
+    pub fn gear(&self) -> Option<Rect> {
+        let (left, _) = self.column()?;
+        let h = self.placement.as_ref()?.metrics.strip_height;
+        Some(Rect { x: left, y: 0.0, w: h * 1.1, h })
+    }
+
+    /// The settings screen, when open.
+    pub fn settings_screen(&self) -> Option<&SettingsScreen> {
+        self.screen.as_ref()
+    }
+
+    pub fn open_settings(&mut self) {
+        let (Some(placement), Some((left, width)), Some(back)) = (&self.placement, self.column(), self.gear()) else { return };
+        self.engine.commit_composition();
+        let strip = placement.metrics.strip_height;
+        let view = Rect { x: 0.0, y: strip, w: placement.width as f32, h: placement.height as f32 - strip };
+        let mut screen = SettingsScreen::new(view, back, left, width);
+        screen.rebuild(&self.settings, &self.model, self.portrait());
+        self.cancel();
+        self.screen = Some(screen);
+        self.redraw_all();
+        self.after_engine();
+    }
+
+    pub fn close_settings(&mut self) {
+        if self.screen.take().is_some() {
+            self.redraw_all();
+            self.chips_dirty = true;
+        }
+    }
+
+    fn screen_outcome(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Nothing => {}
+            Outcome::Redraw => self.dirty = Dirty::All,
+            Outcome::Close => self.close_settings(),
+            Outcome::Activate(item, side) => {
+                let mut settings = self.settings.clone();
+                if settings_screen::activate(&mut settings, &self.model, item, side) {
+                    self.engine.clear_learning();
+                }
+                self.apply_settings(settings);
+                self.settings_changed = true;
+            }
+        }
+    }
+
+    /// The globe or a chosen word switched the language: it is kept.
+    fn remember_language(&mut self) {
+        let code = self.model.language().code;
+        if self.settings.language != code {
+            self.settings.language = code.to_string();
+            self.settings_changed = true;
         }
     }
 
@@ -179,9 +339,16 @@ impl Board {
         std::mem::take(&mut self.dirty)
     }
 
+    /// Everything is drawn again (a pending resize draws everything anyway).
+    fn redraw_all(&mut self) {
+        if self.dirty != Dirty::Resize {
+            self.dirty = Dirty::All;
+        }
+    }
+
     fn mark(&mut self, key: usize) {
         match &mut self.dirty {
-            Dirty::All => {}
+            Dirty::All | Dirty::Resize => {}
             Dirty::Keys(keys) => {
                 if !keys.contains(&key) {
                     keys.push(key);
@@ -195,7 +362,7 @@ impl Board {
     fn relayout(&mut self) {
         if let Some(old) = &self.placement {
             self.placement = Some(Placement::new(&self.model.layout(), old.width, old.metrics));
-            self.dirty = Dirty::All;
+            self.redraw_all();
         }
     }
 
@@ -217,7 +384,10 @@ impl Board {
         }
         let m = &placement.metrics;
         let content = (placement.width as f32 * m.content_width_ratio).min(m.max_content_width);
-        let left = (placement.width as f32 - content) / 2.0;
+        // The gear takes the strip's left end.
+        let gear = m.strip_height * 1.1;
+        let left = (placement.width as f32 - content) / 2.0 + gear;
+        let content = content - gear;
         let cell = content / cells.len().max(3) as f32;
         let chips: Vec<Chip> = cells
             .iter()
@@ -246,6 +416,15 @@ impl Board {
 
     pub fn down(&mut self, pointer: i32, x: f32, y: f32, now: u64) {
         self.engine.now = now as i64;
+        if let Some(screen) = &mut self.screen {
+            let outcome = screen.down(pointer, x, y);
+            return self.screen_outcome(outcome);
+        }
+        if self.gear().is_some_and(|gear| gear.distance(x, y) == 0.0) {
+            self.finish();
+            self.held_gear = Some(pointer);
+            return;
+        }
         // A second finger before the first has left: the first key is typed
         // now, as when typing fast with two thumbs.
         self.finish();
@@ -259,7 +438,7 @@ impl Board {
         if self.action(key) == Some(Action::Backspace) {
             self.engine.backspace();
             self.after_engine();
-            held.repeat = Some((now + LONG_PRESS_MS, 0));
+            held.repeat = Some((now + self.long_press_ms(), 0));
             held.done = true;
         }
         self.held = Some(held);
@@ -268,6 +447,13 @@ impl Board {
 
     pub fn moved(&mut self, pointer: i32, x: f32, y: f32, now: u64) {
         self.engine.now = now as i64;
+        if let Some(screen) = &mut self.screen {
+            let outcome = screen.moved(pointer, x, y);
+            return self.screen_outcome(outcome);
+        }
+        if self.held_gear == Some(pointer) && self.gear().is_none_or(|gear| gear.distance(x, y) > 10.0) {
+            self.held_gear = None;
+        }
         if let Some((_, chip)) = self.held_chip.filter(|(held, _)| *held == pointer) {
             // Sliding off a chip takes the tap back.
             if self.chip_at(x, y) != Some(chip) {
@@ -281,7 +467,7 @@ impl Board {
             let index = ((x - popup.rect.x) / popup.cell).floor().clamp(0.0, popup.choices.len() as f32 - 1.0) as usize;
             if index != popup.selected {
                 popup.selected = index;
-                self.dirty = Dirty::All;
+                self.redraw_all();
             }
             return;
         }
@@ -310,6 +496,13 @@ impl Board {
 
     pub fn up(&mut self, pointer: i32, now: u64) {
         self.engine.now = now as i64;
+        if let Some(screen) = &mut self.screen {
+            let outcome = screen.up(pointer);
+            return self.screen_outcome(outcome);
+        }
+        if self.held_gear.take_if(|held| *held == pointer).is_some() {
+            return self.open_settings();
+        }
         if let Some((_, chip)) = self.held_chip.take_if(|(held, _)| *held == pointer) {
             let text = self.chips[chip].text.clone();
             // A word read in another layout ("ghbdtn" -> "привет"): typing
@@ -321,6 +514,7 @@ impl Board {
                 self.model.set_current_language(position);
                 self.language_changed();
                 self.relayout();
+                self.remember_language();
             }
             self.after_engine();
         } else if self.held.as_ref().is_some_and(|held| held.pointer == pointer) {
@@ -331,11 +525,15 @@ impl Board {
     /// The touch was taken away (a gesture of the compositor): nothing is typed.
     pub fn cancel(&mut self) {
         self.held_chip = None;
+        self.held_gear = None;
+        if let Some(screen) = &mut self.screen {
+            screen.cancel();
+        }
         if let Some(held) = self.held.take() {
             self.mark(held.key);
         }
         if self.popup.take().is_some() {
-            self.dirty = Dirty::All;
+            self.redraw_all();
         }
     }
 
@@ -345,7 +543,7 @@ impl Board {
         self.mark(held.key);
         self.last_tap = self.engine.now as u64;
         if let Some(popup) = self.popup.take() {
-            self.dirty = Dirty::All;
+            self.redraw_all();
             self.type_text(&popup.choices[popup.selected]);
         } else if let (Some(path), Some((start_key, start))) = (&held.glide, held.origin) {
             self.end_glide(path, start_key, start);
@@ -386,7 +584,7 @@ impl Board {
         let Some(letter) = self.glide_letter(start_key) else { return };
         self.engine.begin_glide(letter);
         if self.popup.take().is_some() {
-            self.dirty = Dirty::All;
+            self.redraw_all();
         }
         if let Some(held) = &mut self.held {
             let shown = std::mem::replace(&mut held.key, start_key);
@@ -486,6 +684,7 @@ impl Board {
                 self.model.next_language();
                 self.language_changed();
                 self.relayout();
+                self.remember_language();
             }
         }
         self.after_engine();
@@ -494,6 +693,7 @@ impl Board {
     /// Moves time on: Backspace repeats, a held key opens its choices.
     pub fn tick(&mut self, now: u64) {
         self.engine.now = now as i64;
+        let long_press = self.long_press_ms();
         let Some(held) = &mut self.held else { return };
         if let Some((at, count)) = held.repeat {
             if now >= at {
@@ -505,7 +705,7 @@ impl Board {
             }
             return;
         }
-        if held.asked || now < held.since + LONG_PRESS_MS {
+        if held.asked || now < held.since + long_press {
             return;
         }
         held.asked = true; // without choices the key is simply typed on release
@@ -524,7 +724,7 @@ impl Board {
         let x = (rect.x + rect.w / 2.0 - w / 2.0).clamp(4.0, (placement.width as f32 - w - 4.0).max(4.0));
         let y = (rect.y - m.popup_height - 4.0).max(0.0);
         self.popup = Some(Popup { key, choices, selected: 0, rect: Rect { x, y, w, h: m.popup_height }, cell });
-        self.dirty = Dirty::All;
+        self.redraw_all();
     }
 
     /// When `tick` has work next, if a key is held.
@@ -532,7 +732,7 @@ impl Board {
         let held = self.held.as_ref()?;
         match held.repeat {
             Some((at, _)) => Some(at),
-            None if !held.asked => Some(held.since + LONG_PRESS_MS),
+            None if !held.asked => Some(held.since + self.long_press_ms()),
             None => None,
         }
     }
@@ -548,6 +748,7 @@ impl Board {
     /// The text field is gone (its text input was switched off).
     pub fn leave_field(&mut self, now: u64) {
         self.engine.now = now as i64;
+        self.close_settings();
         self.engine.remember_composition_before_deactivation();
         self.new_field();
     }
@@ -1020,5 +1221,107 @@ mod typing_tests {
         assert_eq!(b.take_outputs(), [commit("привет"), preedit(" "), commit(" ")]);
         assert_eq!(b.model.language().code, "ru");
         assert_eq!(b.engine.language(), "ru");
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn board() -> Board {
+        let mut board = Board::default();
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.take_dirty();
+        board
+    }
+
+    fn centre(board: &Board, find: impl Fn(&Action) -> bool) -> (f32, f32) {
+        let rect = board.placement().unwrap().keys.iter().find(|placed| find(&placed.key.action)).unwrap().rect;
+        (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    }
+
+    fn letter(board: &Board, text: &str) -> (f32, f32) {
+        centre(board, |action| *action == Action::Text(text.into()))
+    }
+
+    fn tap(board: &mut Board, at: (f32, f32), now: u64) {
+        board.down(0, at.0, at.1, now);
+        board.up(0, now);
+    }
+
+    #[test]
+    fn settings_take_effect() {
+        let mut b = board();
+        let mut settings = Settings {
+            enabled_languages: vec!["ru".into(), "en".into()],
+            language: "ru".into(),
+            show_language_key: false,
+            long_press_delay: 500,
+            glide: false,
+            autocorrect: false,
+            ..Settings::default()
+        };
+        b.apply_settings(settings.clone());
+        assert_eq!(b.model.language().code, "ru");
+        assert_eq!(b.engine.language(), "ru");
+        assert!(!b.engine.autocorrect && b.glide_disabled);
+        let placement = b.placement().unwrap();
+        assert!(!placement.keys.iter().any(|placed| placed.key.action == Action::Language), "no globe");
+        let e = letter(&b, "е");
+        b.down(0, e.0, e.1, 1000);
+        assert_eq!(b.deadline(), Some(1500));
+        b.cancel();
+        assert!(!b.take_settings_changed(), "applying is not changing");
+
+        // Another key size: the panel is laid out again by the backend.
+        b.take_dirty();
+        settings.key_scale = 1.2;
+        b.apply_settings(settings.clone());
+        assert_eq!(b.take_dirty(), Dirty::Resize);
+        let height = b.placement().unwrap().height;
+        b.resize(1707, Metrics::LANDSCAPE);
+        assert!(b.placement().unwrap().height > height);
+
+        // Another layout of the language in use.
+        settings.language = "en".into();
+        settings.layout_variants.insert("en".into(), "colemak".into());
+        b.apply_settings(settings);
+        assert_eq!(b.placement().unwrap().keys[1].key.label.to_lowercase(), "w");
+    }
+
+    #[test]
+    fn the_gear_opens_settings_and_a_tap_changes_one() {
+        let mut b = board();
+        let gear = b.gear().unwrap();
+        tap(&mut b, (gear.x + gear.w / 2.0, gear.y + gear.h / 2.0), 0);
+        let screen = b.settings_screen().expect("open");
+        let row = screen.rows.iter().find(|row| row.kind == settings_screen::RowKind::Setting(settings_screen::Item::LanguageKey)).unwrap();
+        let (button, view) = (row.button.unwrap(), screen.view);
+        // Scrolled up by a finger until the row is at the top of the list.
+        let middle = view.y + view.h / 2.0;
+        b.down(0, 300.0, middle, 0);
+        b.moved(0, 300.0, middle - (button.y - 10.0), 10);
+        b.up(0, 20);
+        let scroll = b.settings_screen().unwrap().scroll;
+        assert!((scroll - (button.y - 10.0)).abs() < 0.5, "{scroll}");
+        let at = (button.x + button.w / 2.0, view.y + button.y + button.h / 2.0 - scroll);
+        tap(&mut b, at, 30);
+        assert!(!b.settings().show_language_key);
+        assert!(b.take_settings_changed());
+        assert!(b.take_outputs().is_empty(), "nothing typed");
+        // The arrow closes them; the keys are back, without the globe.
+        tap(&mut b, (gear.x + gear.w / 2.0, gear.y + gear.h / 2.0), 0);
+        assert!(b.settings_screen().is_none());
+        assert!(!b.placement().unwrap().keys.iter().any(|placed| placed.key.action == Action::Language));
+    }
+
+    #[test]
+    fn the_globe_keeps_the_language() {
+        let mut b = board();
+        let globe = centre(&b, |a| *a == Action::Language);
+        tap(&mut b, globe, 0);
+        assert!(b.take_settings_changed());
+        assert_eq!(b.settings().language, b.model.language().code);
+        assert_ne!(b.settings().language, "en");
     }
 }

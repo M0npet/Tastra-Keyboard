@@ -22,6 +22,11 @@ impl Reveal {
         Reveal { duration_ms, value: 0.0, from: 0.0, to: 0.0, start_ms: 0, run_ms: 0 }
     }
 
+    /// Another speed (or 0: no slide) from the next slide on.
+    pub fn set_duration(&mut self, duration_ms: u32) {
+        self.duration_ms = duration_ms;
+    }
+
     pub fn show(&mut self, now_ms: u64) {
         self.aim(1.0, now_ms);
     }

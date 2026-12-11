@@ -738,3 +738,45 @@ fn a_nearly_free_fix_in_the_active_language_beats_another_languages_word() {
     assert_eq!(lexicon.best_correction("привет", ""), None);
     assert_eq!(corrected(&lexicon, "пять"), "п'ять");
 }
+
+#[test]
+fn what_the_qt_version_learned_carries_over() {
+    let dir = std::env::temp_dir().join(format!("tastra-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Already learned here: kept, the higher count wins.
+    std::fs::write(dir.join("ru.tsv"), "w\thello\t20\nw\tкот\t4\nu\tTastra\n").unwrap();
+    let entries = crate::qtsettings::parse(include_str!("../../tests/data/qt-tastra.conf"));
+    let mut written = import_qt_learning(&dir, &entries);
+    written.sort();
+    assert_eq!(written, ["en", "ru"]);
+
+    let ru = store::parse(&std::fs::read_to_string(dir.join("ru.tsv")).unwrap());
+    let mut words = ru.words.clone();
+    words.sort();
+    assert_eq!(words, [("don't".to_string(), 1), ("hello".into(), 20), ("кот".into(), 4), ("привет".into(), 3)]);
+    let mut pairs = ru.pairs.clone();
+    pairs.sort();
+    // "как\tдела" is not a pair key (those are joined with U+001F).
+    assert_eq!(pairs, [("я".to_string(), "тебя".to_string(), 2)]);
+    let mut forgotten = ru.forgotten.clone();
+    forgotten.sort();
+    assert_eq!(forgotten, ["x, y", "превет"]);
+    let mut user = ru.user_words.clone();
+    user.sort();
+    assert_eq!(user, ["Tastra", "Ольденбург"]);
+
+    // Schema 1: counts below promotion.
+    let en = store::parse(&std::fs::read_to_string(dir.join("en.tsv")).unwrap());
+    let mut words = en.words.clone();
+    words.sort();
+    assert_eq!(words, [("a".to_string(), PROMOTION_COUNT - 1), ("b".into(), PROMOTION_COUNT - 1)]);
+    assert_eq!(en.pairs, [("good".to_string(), "morning".to_string(), 4)]);
+
+    // And the lexicon reads it.
+    let mut lexicon = Lexicon::new(Paths { learning: Some(dir.clone()), ..Paths::default() });
+    lexicon.set_language("ru");
+    assert!(lexicon.has_word("Ольденбург"));
+    assert!(lexicon.has_word("привет"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

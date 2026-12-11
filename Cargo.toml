@@ -19,3 +19,14 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Drawing is slow without optimisation (a frame of 75 ms instead of 3 ms),
+# too slow for the timing of the slide in the tests: optimised in debug too.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+
+[profile.dev.package.ttf-parser]
+opt-level = 3

@@ -4,9 +4,13 @@
 //! shared-memory buffers use, so a finished picture is copied, not converted.
 
 mod font;
+mod palette;
+mod settings;
 
 pub use font::Font;
+pub use palette::{system_prefers_light, Palette};
 
+use palette::Rgba;
 use tastra_core::board::Board;
 use tastra_core::geometry::PlacedKey;
 use tastra_core::model::{Action, Shift};
@@ -45,49 +49,64 @@ impl PixelRect {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Rgb(u8, u8, u8);
-
-/// Colours of the Qt version's dark theme.
-struct Theme {
-    background: Rgb,
-    key: Rgb,
-    special_key: Rgb,
-    pressed: Rgb,
-    accent: Rgb,
-    accent_pressed: Rgb,
-    text: Rgb,
-    secondary_text: Rgb,
-}
-
-const DARK: Theme = Theme {
-    background: Rgb(0x20, 0x21, 0x24),
-    key: Rgb(0x3c, 0x40, 0x43),
-    special_key: Rgb(0x5f, 0x63, 0x68),
-    pressed: Rgb(0x60, 0x65, 0x6a),
-    accent: Rgb(0x8a, 0xb4, 0xf8),
-    accent_pressed: Rgb(0x9f, 0xc3, 0xff),
-    text: Rgb(0xf1, 0xf3, 0xf4),
-    secondary_text: Rgb(0x9a, 0xa0, 0xa6),
-};
-
-fn paint(color: Rgb) -> Paint<'static> {
+fn paint(color: Rgba) -> Paint<'static> {
     let mut paint = Paint::default();
     // Red and blue change places: the canvas is B, G, R, A.
-    paint.set_color_rgba8(color.2, color.1, color.0, 255);
+    paint.set_color_rgba8(color.2, color.1, color.0, color.3);
     paint.anti_alias = true;
     paint
 }
 
 pub struct Renderer {
     font: Option<Font>,
-    theme: Theme,
+    theme: Palette,
 }
 
 impl Renderer {
     /// Without a font the keys are drawn without letters.
     pub fn new(font: Option<Font>) -> Self {
-        Renderer { font, theme: DARK }
+        Renderer { font, theme: Palette::default() }
+    }
+
+    /// The colours to draw with from now on.
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.theme = palette;
+    }
+
+    pub fn palette(&self) -> &Palette {
+        &self.theme
+    }
+
+    /// The panel's background behind a rectangle of device pixels: the
+    /// gradient of the theme, or its colour.
+    fn background(&self, pixmap: &mut PixmapMut, area: Rect) {
+        let height = pixmap.height() as f32;
+        match self.theme.gradient {
+            Some((top, bottom)) => {
+                let stops =
+                    vec![tiny_skia::GradientStop::new(0.0, palette::skia(top)), tiny_skia::GradientStop::new(1.0, palette::skia(bottom))];
+                let shader = tiny_skia::LinearGradient::new(
+                    tiny_skia::Point::from_xy(0.0, 0.0),
+                    tiny_skia::Point::from_xy(0.0, height),
+                    stops,
+                    tiny_skia::SpreadMode::Pad,
+                    Transform::identity(),
+                );
+                if let Some(shader) = shader {
+                    let paint = Paint { shader, anti_alias: false, ..Paint::default() };
+                    pixmap.fill_rect(area, &paint, Transform::identity(), None);
+                }
+            }
+            None if area.width() >= pixmap.width() as f32 && area.height() >= height => {
+                // The whole picture: a plain fill is many times faster.
+                pixmap.fill(palette::skia(self.theme.background));
+            }
+            None => {
+                let mut solid = paint(self.theme.background);
+                solid.anti_alias = false;
+                pixmap.fill_rect(area, &solid, Transform::identity(), None);
+            }
+        }
     }
 
     /// Draws the whole keyboard. `scale` is device pixels per logical pixel.
@@ -96,8 +115,12 @@ impl Renderer {
         else {
             return;
         };
-        let Rgb(r, g, b) = self.theme.background;
-        pixmap.fill(tiny_skia::Color::from_rgba8(b, g, r, 255));
+        if let Some(all) = Rect::from_xywh(0.0, 0.0, canvas.width as f32, canvas.height as f32) {
+            self.background(&mut pixmap, all);
+        }
+        if let Some(screen) = board.settings_screen() {
+            return self.settings(&mut pixmap, board, screen, scale);
+        }
         for (index, key) in placement.keys.iter().enumerate() {
             self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         }
@@ -110,13 +133,12 @@ impl Renderer {
         let height = ((board.placement()?.metrics.strip_height * scale).ceil() as u32).min(canvas.height);
         let area = PixelRect { x: 0, y: 0, w: canvas.width, h: height };
         let mut pixmap = PixmapMut::from_bytes(&mut canvas.data, canvas.width, canvas.height)?;
-        pixmap.fill_rect(
-            Rect::from_xywh(0.0, 0.0, area.w as f32, area.h as f32)?,
-            &paint(self.theme.background),
-            Transform::identity(),
-            None,
-        );
-        self.strip(&mut pixmap, board, scale);
+        self.background(&mut pixmap, Rect::from_xywh(0.0, 0.0, area.w as f32, area.h as f32)?);
+        if let Some(screen) = board.settings_screen() {
+            self.settings_header(&mut pixmap, board, screen, scale);
+        } else {
+            self.strip(&mut pixmap, board, scale);
+        }
         Some(area)
     }
 
@@ -127,6 +149,9 @@ impl Renderer {
         let to_pixels = Transform::from_scale(scale, scale);
         let size = placement.metrics.font_size * 0.78;
         let first = board.chips().first().map_or(0.0, |chip| chip.rect.x);
+        if let Some(gear) = board.gear() {
+            self.icon_in(pixmap, gear, Icon::Gear, self.theme.secondary_text, size * 1.3, scale);
+        }
         for chip in board.chips() {
             let r = chip.rect;
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
@@ -160,14 +185,16 @@ impl Renderer {
         let right = (((r.x + r.w) * scale).ceil() as u32).min(canvas.width);
         let bottom = (((r.y + r.h) * scale).ceil() as u32).min(canvas.height);
         let area = PixelRect { x, y, w: right - x, h: bottom - y };
+        if board.settings_screen().is_some() {
+            return None;
+        }
         // The corners outside the rounded key.
-        let behind = Rect::from_xywh(x as f32, y as f32, area.w as f32, area.h as f32)?;
-        pixmap.fill_rect(behind, &paint(self.theme.background), Transform::identity(), None);
+        self.background(&mut pixmap, Rect::from_xywh(x as f32, y as f32, area.w as f32, area.h as f32)?);
         self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         Some(area)
     }
 
-    fn text(&self, pixmap: &mut PixmapMut, text: &str, size: f32, centre: (f32, f32), ink: Rgb, to_pixels: Transform) {
+    fn text(&self, pixmap: &mut PixmapMut, text: &str, size: f32, centre: (f32, f32), ink: Rgba, to_pixels: Transform) {
         if let Some(outline) = self.font.as_ref().and_then(|font| font.text(text, size, centre.0, centre.1)) {
             pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, to_pixels, None);
         }
@@ -188,6 +215,13 @@ impl Renderer {
         let r = placed.rect;
         if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, metrics.key_radius) {
             pixmap.fill_path(&shape, &paint(fill), FillRule::Winding, to_pixels, None);
+            if theme.borders {
+                // A ring between the outline and one pixel inside it: a fill,
+                // much cheaper than stroking.
+                if let Some(ring) = ring(r.x, r.y, r.w, r.h, metrics.key_radius, 1.0) {
+                    pixmap.fill_path(&ring, &paint(theme.border), FillRule::EvenOdd, to_pixels, None);
+                }
+            }
         }
 
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
@@ -227,7 +261,8 @@ impl Renderer {
         let to_pixels = Transform::from_scale(scale, scale);
         let r = popup.rect;
         if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, 14.0) {
-            pixmap.fill_path(&shape, &paint(theme.special_key), FillRule::Winding, to_pixels, None);
+            // Opaque even over a gradient: the choices must be readable.
+            pixmap.fill_path(&shape, &paint(theme.special_key.opaque()), FillRule::Winding, to_pixels, None);
         }
         for (index, choice) in popup.choices.iter().enumerate() {
             let x = r.x + index as f32 * popup.cell;
@@ -243,12 +278,26 @@ impl Renderer {
     }
 }
 
+/// The border of a rounded rectangle, `width` wide, inside it.
+pub(crate) fn ring(x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32) -> Option<Path> {
+    let mut p = PathBuilder::new();
+    for (inset, r) in [(0.0, radius), (width, (radius - width).max(0.0))] {
+        add_rounded_rect(&mut p, x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset, r);
+    }
+    p.finish()
+}
+
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
+    let mut p = PathBuilder::new();
+    add_rounded_rect(&mut p, x, y, w, h, radius);
+    p.finish()
+}
+
+fn add_rounded_rect(p: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32) {
     let r = radius.min(w / 2.0).min(h / 2.0);
     // Distance of the control points that makes a cubic curve a quarter circle.
     let k = r * 0.447_715_25;
     let (right, bottom) = (x + w, y + h);
-    let mut p = PathBuilder::new();
     p.move_to(x + r, y);
     p.line_to(right - r, y);
     p.cubic_to(right - k, y, right, y + k, right, y + r);
@@ -259,7 +308,6 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
     p.line_to(x, y + r);
     p.cubic_to(x, y + k, x + k, y, x + r, y);
     p.close();
-    p.finish()
 }
 
 /// The icon of a key that has no label, and whether it is filled in.
@@ -307,4 +355,73 @@ fn icon(action: &Action, shift: Shift) -> (Option<Path>, bool) {
         _ => return (None, false),
     };
     (p.finish(), filled)
+}
+
+/// Icons drawn outside the keys.
+#[derive(Clone, Copy)]
+enum Icon {
+    /// Opens the settings.
+    Gear,
+    /// Closes the settings.
+    Back,
+}
+
+impl Renderer {
+    /// An icon `size` logical pixels across in the middle of `r`.
+    fn icon_in(&self, pixmap: &mut PixmapMut, r: tastra_core::geometry::Rect, icon: Icon, ink: Rgba, size: f32, scale: f32) {
+        let place = Transform::from_scale(size, size)
+            .post_translate(r.x + r.w / 2.0, r.y + r.h / 2.0)
+            .post_concat(Transform::from_scale(scale, scale));
+        let mut p = PathBuilder::new();
+        match icon {
+            Icon::Gear => {
+                // Eight teeth around a ring.
+                let teeth = 8;
+                for step in 0..teeth * 4 {
+                    let angle = step as f32 / (teeth * 4) as f32 * std::f32::consts::TAU;
+                    let radius = if step % 4 < 2 { 0.48 } else { 0.36 };
+                    let (x, y) = (angle.cos() * radius, angle.sin() * radius);
+                    if step == 0 {
+                        p.move_to(x, y);
+                    } else {
+                        p.line_to(x, y);
+                    }
+                }
+                p.close();
+                p.push_circle(0.0, 0.0, 0.17);
+                if let Some(path) = p.finish() {
+                    pixmap.fill_path(&path, &paint(ink), FillRule::EvenOdd, place, None);
+                }
+            }
+            Icon::Back => {
+                p.move_to(0.4, 0.0);
+                p.line_to(-0.4, 0.0);
+                p.move_to(-0.05, -0.35);
+                p.line_to(-0.4, 0.0);
+                p.line_to(-0.05, 0.35);
+                let stroke = Stroke { width: 0.1, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+                if let Some(path) = p.finish() {
+                    pixmap.stroke_path(&path, &paint(ink), &stroke, place, None);
+                }
+            }
+        }
+    }
+
+    /// Text starting at `x` (or centred on it), made smaller to fit `room`.
+    #[allow(clippy::too_many_arguments)]
+    fn text_at(&self, pixmap: &mut PixmapMut, text: &str, size: f32, x: f32, cy: f32, room: f32, centred: bool, ink: Rgba, scale: f32) {
+        let Some(font) = &self.font else { return };
+        let Some(mut outline) = font.text(text, size, 0.0, cy) else { return };
+        let width = outline.bounds().width();
+        if width > room && room > 0.0 {
+            match font.text(text, size * room / width, 0.0, cy) {
+                Some(smaller) => outline = smaller,
+                None => return,
+            }
+        }
+        let bounds = outline.bounds();
+        let shift = if centred { x - (bounds.left() + bounds.right()) / 2.0 } else { x - bounds.left() };
+        let place = Transform::from_translate(shift, 0.0).post_concat(Transform::from_scale(scale, scale));
+        pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, place, None);
+    }
 }

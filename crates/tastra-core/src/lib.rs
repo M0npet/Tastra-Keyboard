@@ -11,5 +11,8 @@ pub mod glide;
 pub mod hunspell;
 pub mod lexicon;
 pub mod model;
+pub mod qtsettings;
 pub mod reveal;
+pub mod settings;
+pub mod settings_screen;
 pub mod visibility;

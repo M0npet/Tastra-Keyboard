@@ -19,10 +19,11 @@ use std::time::Instant;
 
 use tastra_core::board::{Board, Dirty, Key, Op, KEYSYM_BACKSPACE, KEYSYM_RETURN};
 use tastra_core::geometry::Metrics;
-use tastra_core::lexicon::Paths;
+use tastra_core::lexicon::{import_qt_learning, Paths};
 use tastra_core::reveal::{plasma_duration_ms, Reveal};
+use tastra_core::settings::{Settings, Store};
 use tastra_core::visibility::Visibility;
-use tastra_render::{Canvas, Font, PixelRect, Renderer};
+use tastra_render::{system_prefers_light, Canvas, Font, Palette, PixelRect, Renderer};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
@@ -183,6 +184,12 @@ struct App {
     renderer: Renderer,
     visibility: Visibility,
     reveal: Reveal,
+    /// Where the settings are kept.
+    store: Store,
+    /// A whole slide at Plasma's animation speed.
+    slide_ms: u32,
+    /// Plasma's colours are light (for the "system" theme).
+    system_light: bool,
 
     /// The scale the compositor asked for, in 120ths; 0: not told yet.
     preferred_scale: u32,
@@ -207,6 +214,16 @@ impl App {
         if font.is_none() {
             eprintln!("tastra: no font found (set TASTRA_FONT to a .ttf file); keys have no letters");
         }
+        let paths = Paths::system();
+        let store = Store::system();
+        let settings = first_settings(&store, &paths);
+        let mut board = Board::new(paths);
+        board.apply_settings(settings);
+        let slide_ms = plasma_duration_ms(&kdeglobals);
+        let system_light = system_prefers_light(&kdeglobals);
+        let mut renderer = Renderer::new(font);
+        renderer.set_palette(Palette::from_settings(board.settings(), system_light));
+        let reveal = Reveal::new(if board.settings().panel_slide { slide_ms } else { 0 });
         App {
             qh,
             started: Instant::now(),
@@ -225,10 +242,13 @@ impl App {
             context: None,
             serial: 0,
             kwin_holds_preedit: false,
-            board: Board::new(Paths::system()),
-            renderer: Renderer::new(font),
+            board,
+            renderer,
             visibility: Visibility::default(),
-            reveal: Reveal::new(plasma_duration_ms(&kdeglobals)),
+            reveal,
+            store,
+            slide_ms,
+            system_light,
             preferred_scale: 0,
             scale: 120,
             canvas: None,
@@ -351,9 +371,17 @@ impl App {
                 }
             }
         }
+        if self.board.take_settings_changed() {
+            self.settings_changed();
+        }
         let strip = self.board.take_chips_dirty();
         match self.board.take_dirty() {
             Dirty::All => return self.draw_all(),
+            Dirty::Resize => {
+                // Another key size: another panel height.
+                self.needs_layout = true;
+                return self.lay_out();
+            }
             Dirty::Keys(keys) => keys.into_iter().for_each(|key| self.draw_key(key)),
             Dirty::Nothing => {}
         }
@@ -361,6 +389,21 @@ impl App {
         // again when they close.
         if strip && self.board.popup().is_none() {
             self.draw_strip();
+        }
+    }
+
+    /// The user changed a setting on the keyboard: kept, and the colours
+    /// and the slide follow it.
+    fn settings_changed(&mut self) {
+        let settings = self.board.settings();
+        if let Err(error) = self.store.save(settings) {
+            eprintln!("tastra: settings not saved to {}: {error}", self.store.file.display());
+        }
+        self.reveal.set_duration(if settings.panel_slide { self.slide_ms } else { 0 });
+        let palette = Palette::from_settings(settings, self.system_light);
+        if &palette != self.renderer.palette() {
+            self.renderer.set_palette(palette);
+            self.draw_all();
         }
     }
 
@@ -807,3 +850,52 @@ delegate_noop!(App: WpViewport);
 delegate_noop!(App: WpFractionalScaleManagerV1);
 delegate_noop!(App: ZwpInputPanelV1);
 delegate_noop!(App: ZwpInputPanelSurfaceV1);
+
+/// The settings; on the very first start the Qt version's, with what it
+/// learned (its file is only read).
+fn first_settings(store: &Store, paths: &Paths) -> Settings {
+    let (settings, qt) = store.load();
+    if let Some(entries) = qt {
+        if let Some(dir) = &paths.learning {
+            let languages = import_qt_learning(dir, &entries);
+            if !languages.is_empty() {
+                eprintln!("tastra: learned words of the Qt version taken over ({})", languages.join(", "));
+            }
+        }
+        match store.save(&settings) {
+            Ok(()) => eprintln!("tastra: settings of the Qt version taken over into {}", store.file.display()),
+            Err(error) => eprintln!("tastra: settings not saved to {}: {error}", store.file.display()),
+        }
+    }
+    settings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_start_takes_over_the_qt_version() {
+        let dir = std::env::temp_dir().join(format!("tastra-first-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config/tastra")).unwrap();
+        let qt = include_str!("../../tastra-core/tests/data/qt-tastra.conf");
+        std::fs::write(dir.join("config/tastra/tastra.conf"), qt).unwrap();
+        let store = Store::in_dir(&dir.join("config"));
+        let paths = Paths { learning: Some(dir.join("learned")), ..Paths::default() };
+
+        let settings = first_settings(&store, &paths);
+        assert_eq!(settings.language, "ru");
+        assert!(store.file.is_file(), "kept in its own file");
+        assert!(dir.join("learned/ru.tsv").is_file() && dir.join("learned/en.tsv").is_file());
+
+        // Later starts read only their own file.
+        std::fs::write(dir.join("learned/ru.tsv"), "w\tkept\t3\n").unwrap();
+        let mut changed = settings.clone();
+        changed.language = "uk".into();
+        store.save(&changed).unwrap();
+        assert_eq!(first_settings(&store, &paths).language, "uk");
+        assert_eq!(std::fs::read_to_string(dir.join("learned/ru.tsv")).unwrap(), "w\tkept\t3\n", "not imported twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
