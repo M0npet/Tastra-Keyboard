@@ -301,6 +301,8 @@ pub struct Paths {
     pub emoji_test: Option<PathBuf>,
     /// Where pinned clipboard images are kept (the first is written to).
     pub clipboard_images: Vec<PathBuf>,
+    /// The user's shortcuts ("omw = on my way"), shared with the Qt version.
+    pub shortcuts: Option<PathBuf>,
 }
 
 impl Paths {
@@ -334,6 +336,7 @@ impl Paths {
             emoji_test: crate::emoji::system_file(),
             // Ours, then the Qt version's (QStandardPaths' AppLocalDataLocation).
             clipboard_images: vec![user_data.join("clipboard-images"), user_data.join("tastra/clipboard-images")],
+            shortcuts: Some(env("TASTRA_SHORTCUTS_FILE").unwrap_or_else(|| config.join("shortcuts.txt"))),
         }
     }
 

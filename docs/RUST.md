@@ -139,9 +139,15 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   one-handed when chosen; ••• at the right of the words shows it in their
   place, ‹ brings them back.
 
-Not yet: a photo behind the keys, voice, Morse, sounds, text shortcuts,
-the personal dictionary as a list, key popups, resize, the delete gesture
-(slide left from Backspace).
+- Sliding left from Backspace deletes word by word (with KWin's fake input
+  it selects the words, sliding back takes them out, the release deletes;
+  otherwise a character a step).
+- Shortcuts from `~/.config/tastra/shortcuts.txt` (the Qt version's file):
+  the expansion comes first in the strip.
+
+Not yet: a photo behind the keys, voice, Morse, sounds, adding words and
+shortcuts on the keyboard and the personal dictionary as a list, key
+popups, resize.
 
 ## How it stays light
 

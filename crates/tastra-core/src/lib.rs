@@ -21,4 +21,5 @@ pub mod qtsettings;
 pub mod reveal;
 pub mod settings;
 pub mod settings_screen;
+pub mod shortcuts;
 pub mod visibility;

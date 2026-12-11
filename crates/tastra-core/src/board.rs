@@ -23,6 +23,7 @@ use crate::lexicon::{Lexicon, Paths};
 use crate::model::{Action, Arrangement, Model, Shift, LANGUAGES};
 use crate::settings::Settings;
 use crate::settings_screen::{self, Outcome, SettingsScreen};
+use crate::shortcuts::Shortcuts;
 
 /// X11 keysyms, as `zwp_input_method_context_v1.keysym` wants them.
 pub const KEYSYM_BACKSPACE: u32 = 0xff08;
@@ -61,6 +62,9 @@ struct Held {
     origin: Option<(usize, (f32, f32))>,
     /// The finger's path, once it glides.
     glide: Option<Vec<Point>>,
+    /// Backspace: where the finger came down (x), and how many steps it
+    /// has slid to the left since.
+    delete_slide: Option<(f32, usize)>,
 }
 
 /// A glided path is kept up to this many points.
@@ -211,6 +215,8 @@ pub struct Board {
     fresh_image: Option<(String, u64)>,
     /// The image the keyboard itself put on the clipboard last.
     pasted_image: Option<String>,
+    /// The user's shortcuts ("omw" -> "on my way").
+    pub shortcuts: Shortcuts,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -231,8 +237,10 @@ impl Board {
     pub fn new(paths: Paths) -> Board {
         let emoji = Catalog::load(paths.emoji_test.as_deref(), paths.emoji.clone());
         let clipboard_dirs = paths.clipboard_images.clone();
+        let shortcuts = Shortcuts::load(paths.shortcuts.clone());
         let clipboard = History::new(true, &[], clipboard_dirs.clone());
-        let mut board = Board { engine: Engine::with_lexicon(Lexicon::new(paths)), emoji, clipboard, clipboard_dirs, ..Board::default() };
+        let mut board =
+            Board { engine: Engine::with_lexicon(Lexicon::new(paths)), emoji, clipboard, clipboard_dirs, shortcuts, ..Board::default() };
         board.language_changed();
         board
     }
@@ -689,6 +697,13 @@ impl Board {
         let target = engine.autocorrect_target();
         let typed = engine.current_word();
         let mut list: Vec<String> = engine.suggestions().to_vec();
+        // A shortcut's expansion owns the strip (the Qt version).
+        if let Some(expansion) = self.shortcuts.expansion(typed).filter(|_| !engine.sensitive()) {
+            list.retain(|word| word != expansion);
+            list.insert(0, expansion.to_string());
+            list.truncate(3);
+            return list;
+        }
         let unknown = !engine.sensitive() && typed.chars().count() >= 2 && !engine.current_word_known();
         if !target.is_empty() {
             let mut ordered = vec![typed.to_string(), target.to_string()];
@@ -1171,6 +1186,36 @@ impl Board {
         self.after_engine();
     }
 
+    /// The slide from Backspace reached `step` (from `done`). With shortcuts
+    /// it selects whole words before the cursor (Ctrl+Shift+Left), sliding
+    /// back takes them out again, the release deletes the selection
+    /// (LatinIME's delete pointer, as in the Qt version); otherwise each step
+    /// deletes a character.
+    fn delete_slide(&mut self, pointer: i32, step: usize, done: usize) {
+        let selects = self.can_select() && !self.field.secure && self.emoji_search.is_none();
+        let step = step.min(64);
+        if selects {
+            if done == 0 && step > 0 {
+                self.engine.commit_composition();
+                self.engine.reset_composition();
+            }
+            for _ in done..step {
+                self.engine.chord(Chord::ctrl_shift(ChordKey::Left));
+            }
+            for _ in step..done {
+                self.engine.chord(Chord::ctrl_shift(ChordKey::Right));
+            }
+        } else if step > done {
+            self.engine.backspace_repeated(step - done);
+            self.after_engine();
+        } else {
+            return;
+        }
+        if let Some(held) = self.held.as_mut().filter(|held| held.pointer == pointer) {
+            held.delete_slide = held.delete_slide.map(|(start, _)| (start, step));
+        }
+    }
+
     /// After anything that may have changed the text or the cursor.
     fn after_engine(&mut self) {
         self.update_auto_shift();
@@ -1232,11 +1277,13 @@ impl Board {
         }
         let Some(key) = self.placement.as_ref().and_then(|p| p.hit(x, y)) else { return };
         let origin = self.glide_letter(key).map(|_| (key, (x, y)));
-        let mut held = Held { pointer, key, since: now, repeat: None, done: false, asked: false, at: (x, y), origin, glide: None };
+        let mut held =
+            Held { pointer, key, since: now, repeat: None, done: false, asked: false, at: (x, y), origin, glide: None, delete_slide: None };
         if self.action(key) == Some(Action::Backspace) {
             self.backspace();
             held.repeat = Some((now + self.long_press_ms(), 0));
             held.done = true;
+            held.delete_slide = Some((x, 0));
         }
         self.held = Some(held);
         self.mark(key);
@@ -1281,6 +1328,16 @@ impl Board {
             return;
         }
         held.at = (x, y);
+        if let Some((start, done)) = held.delete_slide {
+            // Gboard: sliding left from Backspace deletes word by word.
+            let width = self.placement.as_ref().map_or(60.0, |p| p.keys[held.key].rect.w);
+            let step = ((start - x) / (width * 0.2).max(18.0)).floor().max(0.0) as usize;
+            if step != done {
+                held.repeat = None;
+                return self.delete_slide(pointer, step, done);
+            }
+            return;
+        }
         let (old, origin) = (held.key, held.origin);
         let new = self.placement.as_ref().and_then(|p| p.hit(x, y));
         if held.glide.is_some() {
@@ -1295,8 +1352,18 @@ impl Board {
             return;
         }
         // On another key: that one counts, from now.
-        self.held =
-            new.map(|key| Held { pointer, key, since: now, repeat: None, done: false, asked: false, at: (x, y), origin, glide: None });
+        self.held = new.map(|key| Held {
+            pointer,
+            key,
+            since: now,
+            repeat: None,
+            done: false,
+            asked: false,
+            at: (x, y),
+            origin,
+            glide: None,
+            delete_slide: None,
+        });
         self.mark(old);
         if let Some(key) = new {
             self.mark(key);
@@ -1424,6 +1491,11 @@ impl Board {
             panel.cancel();
         }
         self.held_tool = None;
+        if let Some((_, words)) = self.held.as_ref().and_then(|held| held.delete_slide) {
+            // A taken-away slide deletes nothing: the selection goes back.
+            let pointer = self.held.as_ref().map_or(0, |held| held.pointer);
+            self.delete_slide(pointer, 0, words);
+        }
         if let Some(held) = self.held.take() {
             self.mark(held.key);
         }
@@ -1435,6 +1507,14 @@ impl Board {
     /// The held key is let go: it is typed, or the chosen long-press choice.
     fn finish(&mut self) {
         let Some(held) = self.held.take() else { return };
+        if let Some((_, words)) = held.delete_slide {
+            // The words the slide selected go.
+            if words > 0 && self.can_select() && !self.field.secure && self.emoji_search.is_none() {
+                self.engine.chord(Chord::plain(ChordKey::Backspace));
+            }
+            self.mark(held.key);
+            return self.after_engine();
+        }
         self.mark(held.key);
         self.last_tap = self.engine.now as u64;
         if let Some(popup) = self.popup.take() {
@@ -1708,6 +1788,7 @@ impl Board {
         self.cancel();
         self.field = FieldState::default();
         self.toolbar_expanded = false;
+        self.shortcuts.reload(); // edits count without a restart
         self.refresh_editing_panel();
         self.engine.set_sensitive(false);
         self.engine.reset_input_context();
@@ -2755,5 +2836,55 @@ mod clipboard_tests {
         b.close_clipboard();
         b.clipboard_changed(Content::Image(png, "image/png".into()), 3100);
         assert!(b.chips().is_empty());
+    }
+
+    #[test]
+    fn sliding_left_from_backspace_deletes_words() {
+        let mut b = board();
+        b.set_chords(true);
+        let back = b.placement().unwrap().keys.iter().find(|k| k.key.action == Action::Backspace).unwrap().rect;
+        let (x, y) = mid(back);
+        b.down(0, x, y, 0);
+        assert_eq!(chords(&mut b), [Op::Key(Key::Backspace)], "a touch deletes");
+        let step = (back.w * 0.2).max(18.0);
+        b.moved(0, x - step * 2.0 - 1.0, y, 10);
+        assert_eq!(chords(&mut b), vec![Op::Chord(Chord::ctrl_shift(ChordKey::Left)); 2]);
+        b.moved(0, x - step - 1.0, y, 20);
+        assert_eq!(chords(&mut b), [Op::Chord(Chord::ctrl_shift(ChordKey::Right))]);
+        b.up(0, 30);
+        assert_eq!(chords(&mut b), [Op::Chord(Chord::plain(ChordKey::Backspace))]);
+        assert!(b.chips().iter().all(|chip| chip.text != "m"), "no key typed");
+        // Without shortcuts: a character a step.
+        b.set_chords(false);
+        b.down(0, x, y, 100);
+        chords(&mut b);
+        b.moved(0, x - step * 3.0 - 1.0, y, 110);
+        b.up(0, 120);
+        assert_eq!(chords(&mut b), vec![Op::Key(Key::Backspace); 3]);
+    }
+
+    #[test]
+    fn a_shortcut_offers_its_expansion_first() {
+        let file = std::env::temp_dir().join(format!("tastra-board-shortcuts-{}.txt", std::process::id()));
+        std::fs::write(&file, "omw = on my way\n").unwrap();
+        let mut b = Board::new(Paths { shortcuts: Some(file.clone()), ..Paths::default() });
+        b.resize(1707, Metrics::LANDSCAPE);
+        for letter in ["o", "m", "w"] {
+            let at = b.placement().unwrap().keys.iter().find(|k| k.key.action == Action::Text(letter.into())).unwrap().rect;
+            tap(&mut b, mid(at), 0);
+        }
+        assert_eq!(b.chips()[0].text, "on my way");
+        let first = b.chips()[0].rect;
+        tap(&mut b, mid(first), 10);
+        let text: String = b
+            .take_outputs()
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Commit(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("on my way"), "{text:?}");
+        std::fs::remove_file(file).unwrap();
     }
 }
