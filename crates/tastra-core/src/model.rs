@@ -17,6 +17,10 @@ pub enum Action {
     SymbolPage,
     /// The globe: the next language.
     Language,
+    /// An emoji of the fast-access row.
+    Emoji(String),
+    /// Opens the emoji panel.
+    EmojiPanel,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +200,10 @@ pub struct Model {
     pub symbol_hints: bool,
     /// A row of digits above the letters (settings).
     pub number_row: bool,
+    /// The emoji key beside the globe (settings).
+    pub show_emoji_key: bool,
+    /// The fast-access row of emoji above the keys; empty when it is off.
+    pub emoji_row: Vec<String>,
     pub arrangement: Arrangement,
 }
 
@@ -211,6 +219,8 @@ impl Default for Model {
             show_language_key: true,
             symbol_hints: true,
             number_row: false,
+            show_emoji_key: false,
+            emoji_row: Vec::new(),
             arrangement: Arrangement::Full,
         }
     }
@@ -474,19 +484,29 @@ impl Model {
         comma.label = ",".into();
         period.label = ".".into();
         // A hidden globe leaves its room to Space.
-        let globe = self.show_language_key;
+        let (globe, emoji) = (self.show_language_key, self.show_emoji_key);
         let mut bottom = vec![key(Action::Symbols, 1.5, if self.symbols.is_some() { "ABC" } else { "?123" }), comma];
         if globe {
             bottom.push(key(Action::Language, 1.0, ""));
         }
-        bottom.push(key(Action::Space, columns - if globe { 6.0 } else { 5.0 }, self.language().label));
+        if emoji {
+            bottom.push(key(Action::EmojiPanel, 1.0, "\u{1F60A}"));
+        }
+        let space = columns - 5.0 - f32::from(u8::from(globe)) - f32::from(u8::from(emoji));
+        bottom.push(key(Action::Space, space, self.language().label));
         bottom.push(period);
         bottom.push(key(Action::Enter, 1.5, ""));
         let mut rows = vec![first, second, third_row, bottom];
         if self.number_row && self.symbols.is_none() {
             rows.insert(0, "1234567890".chars().map(|c| text_key(c.to_string(), false)).collect());
         }
-        let height_rows = if self.number_row { 5 } else { 4 };
+        let mut height_rows = if self.number_row { 5 } else { 4 };
+        if !self.emoji_row.is_empty() {
+            // Gboard's fast-access row, above all, on letters and symbols.
+            let weight = columns / self.emoji_row.len() as f32;
+            rows.insert(0, self.emoji_row.iter().map(|e| key(Action::Emoji(e.clone()), weight, e)).collect());
+            height_rows += 1;
+        }
         Layout { rows, arrangement: self.arrangement, height_rows }
     }
 }

@@ -8,7 +8,8 @@ repository.workspace = true
 
 [dependencies]
 tastra-core.workspace = true
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+# png-format: the pictures of colour emoji are PNG.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 
 [dev-dependencies]

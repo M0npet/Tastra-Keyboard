@@ -11,13 +11,15 @@ desktop="$HOME/.local/share/applications/io.github.m0npet.TastraRust.desktop"
 
 cargo build --release --locked --manifest-path "$repo/Cargo.toml"
 install -Dm755 "$repo/target/release/tastra" "$bin"
-# The word lists (frequencies, word pairs, block list): the program looks
-# for them in ../share/tastra next to itself.
+# The word lists (frequencies, word pairs, block list) and the emoji
+# keywords: the program looks for them in ../share/tastra next to itself.
 data="$HOME/.local/share/tastra"
 for set in frequency bigrams blocklist; do
     mkdir -p "$data/$set"
     cp "$repo/data/$set/"*.txt "$data/$set/"
 done
+mkdir -p "$data/emoji"
+cp "$repo/data/emoji/"*.tsv "$data/emoji/"
 mkdir -p "$(dirname "$desktop")"
 cat > "$desktop" <<DESKTOP
 [Desktop Entry]
@@ -37,6 +39,12 @@ if ! ls /usr/lib/libhunspell*.so* >/dev/null 2>&1; then
 fi
 if ! ls /usr/share/hunspell/*.dic "$data/dictionaries/"*.dic >/dev/null 2>&1; then
     echo "No Hunspell dictionaries found: $repo/scripts/tastra-dictionaries.sh fetches them"
+fi
+if [ ! -e /usr/share/unicode/emoji/emoji-test.txt ]; then
+    echo "No Unicode emoji list: the emoji panel has only ~55 emoji. sudo pacman -S --needed unicode-emoji"
+fi
+if ! fc-list ':charset=1f600' file 2>/dev/null | grep -qi emoji; then
+    echo "No colour emoji font: sudo pacman -S --needed noto-fonts-emoji"
 fi
 echo "Now: kcmshell6 kcm_virtualkeyboard  ->  Tastra (Rust)  ->  Apply"
 echo "Back to the Qt version: the same window  ->  Tastra  ->  Apply"

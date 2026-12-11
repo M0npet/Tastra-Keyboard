@@ -39,6 +39,10 @@ pub enum Item {
     InterfaceLanguage,
     NumberRow,
     KeyboardLayout,
+    EmojiKey,
+    EmojiRow,
+    EmojiSuggestions,
+    GlideTrail,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -207,13 +211,16 @@ impl SettingsScreen {
         setting(&mut rows, &mut y, Item::InterfaceLanguage, t.tr("Interface language").into(), Value::Button(interface), false);
 
         section(&mut rows, &mut y, t.tr("Preferences"));
+        setting(&mut rows, &mut y, Item::NumberRow, t.tr("Number row").into(), on_off(t, settings.number_row), false);
+        setting(&mut rows, &mut y, Item::EmojiKey, t.tr("Show emoji switch key").into(), on_off(t, settings.show_emoji_key), false);
+        // Gboard: greyed out while the emoji key is shown.
         setting(
             &mut rows,
             &mut y,
             Item::LanguageKey,
             t.tr("Show language switch key").into(),
             on_off(t, settings.show_language_key),
-            false,
+            settings.show_emoji_key,
         );
         setting(
             &mut rows,
@@ -223,6 +230,7 @@ impl SettingsScreen {
             on_off(t, settings.symbol_hints),
             false,
         );
+        setting(&mut rows, &mut y, Item::EmojiRow, t.tr("Emoji fast-access row").into(), on_off(t, settings.emoji_row), false);
         setting(
             &mut rows,
             &mut y,
@@ -239,7 +247,6 @@ impl SettingsScreen {
             Value::Stepper(format!("{} %", (settings.key_scale * 100.0).round())),
             false,
         );
-        setting(&mut rows, &mut y, Item::NumberRow, t.tr("Number row").into(), on_off(t, settings.number_row), false);
         let arrangement = match settings.layout_mode.as_str() {
             "split" => t.tr("Split"),
             "left" => t.tr("Compact left"),
@@ -247,7 +254,6 @@ impl SettingsScreen {
             _ => t.tr("Full width"),
         };
         setting(&mut rows, &mut y, Item::KeyboardLayout, t.tr("Keyboard layout").into(), Value::Button(arrangement.into()), false);
-        setting(&mut rows, &mut y, Item::PanelSlide, t.tr("Slide in and out").into(), on_off(t, settings.panel_slide), false);
 
         section(&mut rows, &mut y, t.tr("Theme"));
         let theme = match settings.theme.as_str() {
@@ -270,6 +276,7 @@ impl SettingsScreen {
         setting(&mut rows, &mut y, Item::Suggestions, t.tr("Suggestions").into(), on_off(t, settings.suggestions), false);
         setting(&mut rows, &mut y, Item::NextWord, t.tr("Next-word suggestions").into(), on_off(t, settings.next_word_suggestions), false);
         setting(&mut rows, &mut y, Item::Phrases, t.tr("Phrase suggestions").into(), on_off(t, settings.phrase_suggestions), false);
+        setting(&mut rows, &mut y, Item::EmojiSuggestions, t.tr("Emoji suggestions").into(), on_off(t, settings.emoji_suggestions), false);
         setting(&mut rows, &mut y, Item::BlockOffensive, t.tr("Block offensive words").into(), on_off(t, settings.block_offensive), false);
         setting(&mut rows, &mut y, Item::Autocorrect, t.tr("Autocorrect").into(), on_off(t, settings.autocorrect), false);
         setting(
@@ -299,6 +306,8 @@ impl SettingsScreen {
 
         section(&mut rows, &mut y, t.tr("Glide typing"));
         setting(&mut rows, &mut y, Item::Glide, t.tr("Glide typing engine").into(), on_off(t, settings.glide), false);
+        setting(&mut rows, &mut y, Item::GlideTrail, t.tr("Gesture trail").into(), on_off(t, settings.glide_trail), false);
+        setting(&mut rows, &mut y, Item::PanelSlide, t.tr("Slide in and out").into(), on_off(t, settings.panel_slide), false);
 
         section(&mut rows, &mut y, t.tr("Dictionary"));
         setting(&mut rows, &mut y, Item::Learning, t.tr("Local learning").into(), on_off(t, settings.learning), false);
@@ -465,6 +474,10 @@ pub fn activate(settings: &mut Settings, model: &Model, item: Item, side: Side) 
         Item::Composition => flip(&mut settings.composition),
         Item::NumberRow => flip(&mut settings.number_row),
         Item::KeyboardLayout => settings.layout_mode = next(&LAYOUT_MODES, &settings.layout_mode).to_string(),
+        Item::EmojiKey => flip(&mut settings.show_emoji_key),
+        Item::EmojiRow => flip(&mut settings.emoji_row),
+        Item::EmojiSuggestions => flip(&mut settings.emoji_suggestions),
+        Item::GlideTrail => flip(&mut settings.glide_trail),
         Item::InterfaceLanguage => settings.ui_language = next(&UI_LANGUAGES, &settings.ui_language).to_string(),
     }
     false

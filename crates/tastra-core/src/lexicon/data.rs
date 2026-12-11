@@ -295,6 +295,10 @@ pub struct Paths {
     pub user_dictionary: Option<PathBuf>,
     /// Where what was learned is kept (`<lang>.tsv`); nowhere if `None`.
     pub learning: Option<PathBuf>,
+    /// `<lang>.tsv` emoji keywords.
+    pub emoji: Vec<PathBuf>,
+    /// Unicode's `emoji-test.txt`; the built-in short list if `None`.
+    pub emoji_test: Option<PathBuf>,
 }
 
 impl Paths {
@@ -324,6 +328,8 @@ impl Paths {
             blocklist: in_data("blocklist"),
             user_dictionary: Some(env("TASTRA_DICTIONARY_FILE").unwrap_or_else(|| config.join("dictionary.txt"))),
             learning: Some(user_data.join("learned")),
+            emoji: in_data("emoji"),
+            emoji_test: crate::emoji::system_file(),
         }
     }
 

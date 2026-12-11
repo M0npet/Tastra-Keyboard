@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use crate::emoji::{self, Catalog};
+use crate::emoji_panel::{self, EmojiPanel};
 use crate::engine::{Engine, GlideCase};
 pub use crate::engine::{Key, Op};
 use crate::geometry::{Metrics, Placement, Rect};
@@ -69,6 +71,26 @@ pub struct Popup {
     pub rect: Rect,
     /// Width of one choice.
     pub cell: f32,
+    /// The comma's choices (Gboard): emoji, settings, one-handed; they do
+    /// that rather than type.
+    pub actions: bool,
+}
+
+/// The comma's long-press choices.
+const COMMA_ACTIONS: [&str; 3] = ["\u{1F60A}", "\u{2699}", "\u{270B}"];
+
+/// Gboard's emoji search: the query typed on the keyboard's own letters and
+/// the matching emoji, in place of the strip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmojiSearch {
+    pub query: String,
+    /// "Search emoji", shown while the query is empty.
+    pub label: String,
+    /// The cross that ends the search.
+    pub close: Rect,
+    /// The field with the query.
+    pub field: Rect,
+    pub results: Vec<(String, Rect)>,
 }
 
 /// A word or phrase in the strip above the keys.
@@ -117,6 +139,15 @@ pub struct Board {
     held_gear: Option<i32>,
     /// Pieces of the gesture trail not drawn yet.
     trail: Vec<TrailSegment>,
+    /// The emoji the keyboard offers.
+    pub emoji: Catalog,
+    /// The emoji panel, when open.
+    emoji_panel: Option<EmojiPanel>,
+    /// The category the panel shows, kept between openings.
+    emoji_category: &'static str,
+    emoji_search: Option<EmojiSearch>,
+    /// A finger on the search bar: on a result, or on the cross (`None`).
+    held_search: Option<(i32, Option<usize>)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,7 +166,8 @@ impl Board {
     /// A keyboard that reads its words from these places and keeps what it
     /// learns there (`Board::default()` knows the built-in words only).
     pub fn new(paths: Paths) -> Board {
-        let mut board = Board { engine: Engine::with_lexicon(Lexicon::new(paths)), ..Board::default() };
+        let emoji = Catalog::load(paths.emoji_test.as_deref(), paths.emoji.clone());
+        let mut board = Board { engine: Engine::with_lexicon(Lexicon::new(paths)), emoji, ..Board::default() };
         board.language_changed();
         board
     }
@@ -147,6 +179,7 @@ impl Board {
         let rows = self.model.rows_of(language);
         self.engine.set_language(language.code);
         self.engine.set_keyboard_rows(&rows);
+        self.emoji.set_keyword_language(language.code);
         let mut layouts = Vec::new();
         let mut companions = Vec::new();
         for other in self.model.languages().iter().filter(|other| other.code != language.code) {
@@ -178,6 +211,12 @@ impl Board {
             self.redraw_all();
             self.chips.clear();
             self.update_chips();
+            if self.emoji_panel.is_some() {
+                self.open_emoji();
+            }
+            if self.emoji_search.is_some() {
+                self.update_search();
+            }
             if self.screen.is_some() {
                 let scroll = self.screen.as_ref().map_or(0.0, |screen| screen.scroll);
                 self.open_settings();
@@ -219,6 +258,9 @@ impl Board {
         self.model.show_language_key = s.show_language_key;
         self.model.symbol_hints = s.symbol_hints;
         self.model.number_row = s.number_row;
+        self.model.show_emoji_key = s.show_emoji_key;
+        self.emoji.set_recent(s.emoji_recent.clone());
+        self.model.emoji_row = if s.emoji_row { self.emoji.row() } else { Vec::new() };
         self.model.arrangement = Arrangement::from_setting(&s.layout_mode);
 
         let engine = &mut self.engine;
@@ -302,6 +344,162 @@ impl Board {
             self.redraw_all();
             self.chips_dirty = true;
         }
+    }
+
+    /// The emoji panel, when open.
+    pub fn emoji_panel(&self) -> Option<&EmojiPanel> {
+        self.emoji_panel.as_ref()
+    }
+
+    /// The emoji search, while the query is typed.
+    pub fn emoji_search(&self) -> Option<&EmojiSearch> {
+        self.emoji_search.as_ref()
+    }
+
+    /// Opens the emoji panel in place of the keys.
+    pub fn open_emoji(&mut self) {
+        let (Some(placement), Some((left, width)), Some(back)) = (&self.placement, self.column(), self.gear()) else { return };
+        let m = placement.metrics;
+        let view = Rect { x: 0.0, y: m.strip_height, w: placement.width as f32, h: placement.height as f32 - m.strip_height };
+        let mut panel = EmojiPanel::new(view, back, left, width, m.key_gap, self.portrait());
+        let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
+        panel.title = texts.tr("Emoji").into();
+        panel.search_label = texts.tr("Search emoji").into();
+        panel.show(self.emoji_category, &self.emoji);
+        self.engine.commit_composition();
+        self.cancel();
+        self.close_settings();
+        self.emoji_search = None;
+        self.emoji_panel = Some(panel);
+        self.redraw_all();
+        self.after_engine();
+    }
+
+    pub fn close_emoji(&mut self) {
+        if self.emoji_panel.take().is_some() {
+            self.redraw_all();
+            self.chips_dirty = true;
+        }
+    }
+
+    fn panel_outcome(&mut self, outcome: emoji_panel::Outcome) {
+        use emoji_panel::Outcome as O;
+        match outcome {
+            O::Nothing => {}
+            O::Redraw => self.redraw_all(),
+            O::Close => self.close_emoji(),
+            O::Insert(glyph) => {
+                self.insert_emoji(&glyph);
+                self.redraw_all();
+            }
+            O::Backspace => self.backspace(),
+            O::StartSearch => self.start_emoji_search(),
+            O::Category(category) => {
+                self.emoji_category = category;
+                if let Some(panel) = &mut self.emoji_panel {
+                    panel.show(category, &self.emoji);
+                }
+                self.redraw_all();
+            }
+        }
+    }
+
+    /// Types an emoji (from the panel, the row, the strip or the search) and
+    /// keeps it among the recent ones.
+    fn insert_emoji(&mut self, glyph: &str) {
+        self.stop_emoji_search();
+        self.engine.type_text(glyph);
+        self.emoji.note_used(glyph);
+        self.settings.emoji_recent = self.emoji.recent().to_vec();
+        self.settings_changed = true;
+        if self.settings.emoji_row {
+            let row = self.emoji.row();
+            if row != self.model.emoji_row {
+                self.model.emoji_row = row;
+                self.relayout();
+            }
+        }
+        self.after_engine();
+    }
+
+    /// Gboard: the search field brings the letters back, and they type into it.
+    pub fn start_emoji_search(&mut self) {
+        self.engine.commit_composition();
+        self.close_emoji();
+        let label = Texts::new(i18n::resolve(&self.settings.ui_language)).tr("Search emoji").to_string();
+        self.emoji_search =
+            Some(EmojiSearch { query: String::new(), label, close: Rect::default(), field: Rect::default(), results: Vec::new() });
+        self.update_search();
+        self.redraw_all();
+        self.after_engine();
+    }
+
+    pub fn stop_emoji_search(&mut self) {
+        if self.emoji_search.take().is_some() {
+            self.held_search = None;
+            self.redraw_all();
+            self.chips_dirty = true;
+        }
+    }
+
+    /// The search bar's parts and the emoji matching the query.
+    fn update_search(&mut self) {
+        let (Some(placement), Some((left, width))) = (&self.placement, self.column()) else { return };
+        let h = placement.metrics.strip_height;
+        let Some(search) = &mut self.emoji_search else { return };
+        let query = search.query.trim();
+        let results = if query.is_empty() {
+            let recent = self.emoji.glyphs(emoji::RECENT, "", 30);
+            if recent.is_empty() {
+                self.emoji.glyphs("Smileys", "", 30)
+            } else {
+                recent
+            }
+        } else {
+            self.emoji.glyphs(emoji::ALL, query, 40)
+        };
+        let size = h - 10.0;
+        search.close = Rect { x: left + 4.0, y: 5.0, w: size, h: size };
+        search.field = Rect { x: search.close.x + size + 7.0, y: 5.0, w: (width * 0.32).min(320.0), h: size };
+        let start = search.field.x + search.field.w + 7.0;
+        let end = left + width;
+        search.results = results
+            .into_iter()
+            .enumerate()
+            .map(|(at, glyph)| (glyph, Rect { x: start + at as f32 * h, y: 0.0, w: h, h }))
+            .take_while(|(_, rect)| rect.x + rect.w <= end + 0.5)
+            .collect();
+        self.chips_dirty = true;
+    }
+
+    /// A key typed while the emoji search is on: into the query.
+    fn type_into_search(&mut self, text: &str) -> bool {
+        let Some(search) = &mut self.emoji_search else { return false };
+        match text {
+            "\u{8}" => {
+                search.query.pop();
+            }
+            " " => {
+                if !search.query.is_empty() && !search.query.ends_with(' ') {
+                    search.query.push(' ');
+                }
+            }
+            _ => search.query.push_str(&text.to_lowercase()),
+        }
+        if self.model.shift == Shift::Once {
+            self.model.consume_shift_after_letter();
+            self.auto_shift = false;
+            self.relayout();
+        }
+        self.update_search();
+        true
+    }
+
+    fn backspace(&mut self) {
+        if !self.type_into_search("\u{8}") {
+            self.engine.backspace();
+        }
+        self.after_engine();
     }
 
     fn screen_outcome(&mut self, outcome: Outcome) {
@@ -430,6 +628,12 @@ impl Board {
             list.insert(0, typed.to_string());
             list.truncate(3);
         }
+        if self.settings.emoji_suggestions && !typed.is_empty() && !engine.sensitive() {
+            if let Some(emoji) = self.emoji.emoji_for_word(typed) {
+                list.truncate(2);
+                list.push(emoji);
+            }
+        }
         let phrase = engine.phrase_suggestion();
         if !phrase.is_empty() && !list.iter().any(|word| word == phrase) {
             list.truncate(2);
@@ -449,7 +653,9 @@ impl Board {
         let gear = m.strip_height * 1.1;
         let left = (placement.width as f32 - content) / 2.0 + gear;
         let content = content - gear;
-        let chips: Vec<Chip> = if let Some(word) = &self.save_candidate {
+        let chips: Vec<Chip> = if self.emoji_search.is_some() {
+            Vec::new()
+        } else if let Some(word) = &self.save_candidate {
             let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
             let text = texts.tr1("＋ Add “%1” to dictionary", word);
             vec![Chip { text, rect: Rect { x: left, y: 0.0, w: content, h: m.strip_height }, correction: false, save: true }]
@@ -489,6 +695,20 @@ impl Board {
             let outcome = screen.down(pointer, x, y);
             return self.screen_outcome(outcome);
         }
+        if let Some(panel) = &mut self.emoji_panel {
+            let outcome = panel.down(pointer, x, y, now);
+            return self.panel_outcome(outcome);
+        }
+        let strip = self.placement.as_ref().map_or(0.0, |p| p.metrics.strip_height);
+        if let Some(search) = self.emoji_search.as_ref().filter(|_| y < strip) {
+            let result = search.results.iter().position(|(_, rect)| rect.distance(x, y) == 0.0);
+            let close = search.close.distance(x, y) < 8.0;
+            self.finish();
+            if result.is_some() || close {
+                self.held_search = Some((pointer, result));
+            }
+            return;
+        }
         if self.gear().is_some_and(|gear| gear.distance(x, y) == 0.0) {
             self.finish();
             self.held_gear = Some(pointer);
@@ -509,8 +729,7 @@ impl Board {
         let origin = self.glide_letter(key).map(|_| (key, (x, y)));
         let mut held = Held { pointer, key, since: now, repeat: None, done: false, asked: false, at: (x, y), origin, glide: None };
         if self.action(key) == Some(Action::Backspace) {
-            self.engine.backspace();
-            self.after_engine();
+            self.backspace();
             held.repeat = Some((now + self.long_press_ms(), 0));
             held.done = true;
         }
@@ -523,6 +742,10 @@ impl Board {
         if let Some(screen) = &mut self.screen {
             let outcome = screen.moved(pointer, x, y);
             return self.screen_outcome(outcome);
+        }
+        if let Some(panel) = &mut self.emoji_panel {
+            let outcome = panel.moved(pointer, x, y);
+            return self.panel_outcome(outcome);
         }
         if self.held_gear == Some(pointer) && self.gear().is_none_or(|gear| gear.distance(x, y) > 10.0) {
             self.held_gear = None;
@@ -573,6 +796,18 @@ impl Board {
             let outcome = screen.up(pointer);
             return self.screen_outcome(outcome);
         }
+        if let Some(panel) = &mut self.emoji_panel {
+            let outcome = panel.up(pointer);
+            return self.panel_outcome(outcome);
+        }
+        if let Some((_, result)) = self.held_search.take_if(|(held, _)| *held == pointer) {
+            let glyph = result.and_then(|at| self.emoji_search.as_ref()?.results.get(at).map(|(glyph, _)| glyph.clone()));
+            match glyph {
+                Some(glyph) => self.insert_emoji(&glyph),
+                None => self.stop_emoji_search(),
+            }
+            return;
+        }
         if self.held_gear.take_if(|held| *held == pointer).is_some() {
             return self.open_settings();
         }
@@ -588,6 +823,12 @@ impl Board {
                 return self.after_engine();
             }
             let text = chip.text;
+            if emoji::is_emoji(&text) {
+                // An emoji for the word: the word stays, the emoji after it.
+                self.engine.commit_composition();
+                self.engine.type_text(" ");
+                return self.insert_emoji(&text);
+            }
             // A word kept as typed that the dictionary does not know: it
             // can be added.
             let keep_unknown = text == self.engine.current_word()
@@ -622,8 +863,12 @@ impl Board {
         }
         self.held_chip = None;
         self.held_gear = None;
+        self.held_search = None;
         if let Some(screen) = &mut self.screen {
             screen.cancel();
+        }
+        if let Some(panel) = &mut self.emoji_panel {
+            panel.cancel();
         }
         if let Some(held) = self.held.take() {
             self.mark(held.key);
@@ -640,6 +885,9 @@ impl Board {
         self.last_tap = self.engine.now as u64;
         if let Some(popup) = self.popup.take() {
             self.redraw_all();
+            if popup.actions {
+                return self.comma_action(popup.selected);
+            }
             self.type_text(&popup.choices[popup.selected]);
         } else if let (Some(path), Some((start_key, start))) = (&held.glide, held.origin) {
             // The trail goes with the finger.
@@ -664,7 +912,7 @@ impl Board {
 
     /// The letter of a key a glide can pass.
     fn glide_letter(&self, key: usize) -> Option<char> {
-        if self.glide_disabled || self.model.symbols_active() {
+        if self.glide_disabled || self.model.symbols_active() || self.emoji_search.is_some() {
             return None;
         }
         let Action::Text(text) = self.action(key)? else { return None };
@@ -750,6 +998,9 @@ impl Board {
     /// A key's text, or a long-press choice: letters build the word, the
     /// rest ends it.
     fn type_text(&mut self, text: &str) {
+        if self.type_into_search(text) {
+            return self.after_engine();
+        }
         if text.chars().next().is_some_and(char::is_alphabetic) {
             self.engine.type_letter_at(text, self.touch.take().unwrap_or((0.0, 0.0)));
         } else {
@@ -763,13 +1014,33 @@ impl Board {
         self.after_engine();
     }
 
+    /// A choice of the comma's long press.
+    fn comma_action(&mut self, choice: usize) {
+        match choice {
+            0 => self.open_emoji(),
+            1 => self.open_settings(),
+            _ => {
+                // Gboard's hand: one-handed on, or back to the full width.
+                let mut settings = self.settings.clone();
+                let one_handed = matches!(settings.layout_mode.as_str(), "left" | "right");
+                settings.layout_mode = if one_handed { "full" } else { "right" }.into();
+                self.apply_settings(settings);
+                self.settings_changed = true;
+            }
+        }
+    }
+
     fn type_key(&mut self, key: usize) {
         let Some(action) = self.action(key) else { return };
         match action {
             Action::Text(text) => return self.type_text(&self.model.cased(&text)),
+            Action::Space if self.type_into_search(" ") => {}
             Action::Space => self.engine.space(),
-            Action::Backspace => self.engine.backspace(),
+            Action::Backspace => return self.backspace(),
+            Action::Enter if self.emoji_search.is_some() => self.stop_emoji_search(),
             Action::Enter => self.engine.enter(),
+            Action::Emoji(glyph) => return self.insert_emoji(&glyph),
+            Action::EmojiPanel => return self.open_emoji(),
             Action::Shift => {
                 self.model.press_shift();
                 self.auto_shift = false;
@@ -799,6 +1070,10 @@ impl Board {
     pub fn tick(&mut self, now: u64) {
         self.engine.now = now as i64;
         let long_press = self.long_press_ms();
+        if let Some(panel) = &mut self.emoji_panel {
+            let outcome = panel.tick(now, long_press, &self.emoji);
+            return self.panel_outcome(outcome);
+        }
         if let Some(held) = self.held_chip.filter(|held| !held.done && now >= held.since + long_press) {
             // Gboard: a long press removes a suggestion (a word, not a sign).
             let chip = self.chips[held.chip].clone();
@@ -820,8 +1095,7 @@ impl Board {
                 let count = count + 1;
                 let step = if count >= FAST_REPEAT_AFTER { FAST_REPEAT_MS } else { REPEAT_MS };
                 held.repeat = Some((now + step, count));
-                self.engine.backspace();
-                self.after_engine();
+                self.backspace();
             }
             return;
         }
@@ -832,7 +1106,10 @@ impl Board {
         let key = held.key;
         let Some(placement) = &self.placement else { return };
         let Action::Text(text) = &placement.keys[key].key.action else { return };
-        let choices = self.model.alternates(text);
+        // The comma of the bottom row: Gboard's emoji, settings, one hand.
+        let bottom = placement.keys.last().map_or(0.0, |last| last.rect.y);
+        let actions = text == "," && placement.keys[key].rect.y == bottom;
+        let choices = if actions { COMMA_ACTIONS.iter().map(|c| c.to_string()).collect() } else { self.model.alternates(text) };
         if choices.is_empty() {
             return;
         }
@@ -843,12 +1120,15 @@ impl Board {
         let w = cell * choices.len() as f32;
         let x = (rect.x + rect.w / 2.0 - w / 2.0).clamp(4.0, (placement.width as f32 - w - 4.0).max(4.0));
         let y = (rect.y - m.popup_height - 4.0).max(0.0);
-        self.popup = Some(Popup { key, choices, selected: 0, rect: Rect { x, y, w, h: m.popup_height }, cell });
+        self.popup = Some(Popup { key, choices, selected: 0, rect: Rect { x, y, w, h: m.popup_height }, cell, actions });
         self.redraw_all();
     }
 
     /// When `tick` has work next, if a key is held.
     pub fn deadline(&self) -> Option<u64> {
+        if let Some(panel) = &self.emoji_panel {
+            return panel.deadline(self.long_press_ms());
+        }
         if let Some(chip) = self.held_chip.filter(|held| !held.done) {
             return Some(chip.since + self.long_press_ms());
         }
@@ -872,6 +1152,8 @@ impl Board {
     pub fn leave_field(&mut self, now: u64) {
         self.engine.now = now as i64;
         self.close_settings();
+        self.close_emoji();
+        self.stop_emoji_search();
         self.engine.remember_composition_before_deactivation();
         self.new_field();
     }
@@ -910,7 +1192,8 @@ impl Board {
     /// Shift comes on at the start of a sentence and goes off again when the
     /// cursor leaves it, unless the user set Shift.
     fn update_auto_shift(&mut self) {
-        let wanted = !self.model.symbols_active() && self.engine.wants_auto_uppercase();
+        // The emoji search is typed in lowercase.
+        let wanted = !self.model.symbols_active() && self.emoji_search.is_none() && self.engine.wants_auto_uppercase();
         if wanted && self.model.shift == Shift::Lower {
             self.model.shift = Shift::Once;
             self.auto_shift = true;
@@ -1507,5 +1790,172 @@ mod settings_tests {
         b.up(0, 450);
         assert!(b.take_outputs().is_empty());
         assert!(b.chips().iter().all(|other| other.text.to_lowercase() != "the"), "{:?}", b.chips());
+    }
+}
+
+#[cfg(test)]
+mod emoji_tests {
+    use super::*;
+
+    fn data(name: &str) -> Vec<std::path::PathBuf> {
+        vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data").join(name)]
+    }
+
+    /// The built-in short list of emoji, the CLDR keywords of the repository.
+    fn board(settings: Settings) -> Board {
+        let mut board = Board::new(Paths { emoji: data("emoji"), frequency: data("frequency"), ..Paths::default() });
+        board.apply_settings(Settings { ui_language: "en".into(), ..settings });
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.take_dirty();
+        board
+    }
+
+    fn centre(board: &Board, find: impl Fn(&Action) -> bool) -> (f32, f32) {
+        let rect = board.placement().unwrap().keys.iter().find(|placed| find(&placed.key.action)).unwrap().rect;
+        (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    }
+
+    fn mid(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    fn tap(board: &mut Board, at: (f32, f32), now: u64) {
+        board.down(0, at.0, at.1, now);
+        board.up(0, now);
+    }
+
+    /// All that was sent, as one text (commits only).
+    fn sent(board: &mut Board) -> String {
+        board.take_outputs().into_iter().filter_map(|op| if let Op::Commit(text) = op { Some(text) } else { None }).collect()
+    }
+
+    fn type_word(board: &mut Board, word: &str) {
+        for letter in word.chars() {
+            let at = centre(board, |action| *action == Action::Text(letter.to_string()));
+            tap(board, at, 0);
+        }
+    }
+
+    #[test]
+    fn the_emoji_key_opens_the_panel() {
+        let mut b = board(Settings { show_emoji_key: true, ..Settings::default() });
+        let key = centre(&b, |action| *action == Action::EmojiPanel);
+        let space = b.placement().unwrap().keys.iter().find(|placed| placed.key.action == Action::Space).unwrap().rect;
+        let globe = b.placement().unwrap().keys.iter().find(|placed| placed.key.action == Action::Language).unwrap().rect;
+        assert!((space.w - 3.0 * globe.w).abs() < 30.0, "Space gives the emoji key its room");
+        tap(&mut b, key, 0);
+        let panel = b.emoji_panel().expect("open");
+        assert_eq!(panel.title, "Emoji");
+        assert_eq!(panel.category, "All");
+        let (cell, glyph) = (panel.cell(0), panel.glyphs[0].clone());
+        tap(&mut b, mid(cell), 10);
+        assert_eq!(sent(&mut b), glyph);
+        assert_eq!(b.emoji.recent(), std::slice::from_ref(&glyph));
+        assert!(b.take_settings_changed());
+        assert_eq!(b.settings().emoji_recent, [glyph]);
+        // "Recent" comes first now; a category is chosen by its tab.
+        let panel = b.emoji_panel().unwrap();
+        let food = panel.categories.iter().find(|(name, _)| *name == "Food").unwrap().1;
+        tap(&mut b, mid(food), 20);
+        assert_eq!(b.emoji_panel().unwrap().glyphs[0], "🍎");
+        // Backspace deletes, "ABC" goes back to the letters.
+        let backspace = b.emoji_panel().unwrap().backspace;
+        tap(&mut b, mid(backspace), 30);
+        assert_eq!(b.take_outputs(), [Op::Key(Key::Backspace)]);
+        let abc = b.emoji_panel().unwrap().abc;
+        tap(&mut b, mid(abc), 40);
+        assert!(b.emoji_panel().is_none());
+        // Opened again: the category stays.
+        tap(&mut b, key, 50);
+        assert_eq!(b.emoji_panel().unwrap().category, "Food");
+    }
+
+    #[test]
+    fn the_fast_access_row() {
+        let mut b = board(Settings::default());
+        let plain = b.placement().unwrap().height;
+        let mut settings = b.settings().clone();
+        settings.emoji_row = true;
+        b.apply_settings(settings);
+        assert_eq!(b.take_dirty(), Dirty::Resize);
+        b.resize(1707, Metrics::LANDSCAPE);
+        let placement = b.placement().unwrap();
+        assert_eq!(placement.height, plain + 58 + 7);
+        let row: Vec<_> = placement.keys.iter().take(10).map(|placed| placed.key.action.clone()).collect();
+        assert_eq!(row[0], Action::Emoji("😂".into()));
+        assert!(matches!(&placement.keys[10].key.action, Action::Text(q) if q == "q"));
+        let second = centre(&b, |action| *action == Action::Emoji("❤️".into()));
+        tap(&mut b, second, 0);
+        assert_eq!(sent(&mut b), "❤️");
+        // Used emoji come first.
+        assert_eq!(b.placement().unwrap().keys[0].key.action, Action::Emoji("❤️".into()));
+        assert_eq!(b.placement().unwrap().keys[1].key.action, Action::Emoji("😂".into()));
+    }
+
+    #[test]
+    fn an_emoji_for_the_typed_word() {
+        let mut b = board(Settings::default());
+        type_word(&mut b, "pizza");
+        let chip = b.chips().iter().find(|chip| chip.text == "🍕").expect("suggested").rect;
+        tap(&mut b, mid(chip), 100);
+        assert_eq!(sent(&mut b), "Pizza 🍕", "the word stays, the emoji after it");
+        // Not when switched off.
+        let mut settings = b.settings().clone();
+        settings.emoji_suggestions = false;
+        b.apply_settings(settings);
+        type_word(&mut b, "pizza");
+        assert!(b.chips().iter().all(|chip| chip.text != "🍕"));
+    }
+
+    #[test]
+    fn the_comma_holds_emoji_settings_and_one_hand() {
+        let mut b = board(Settings::default());
+        let comma = centre(&b, |action| *action == Action::Text(",".into()));
+        b.down(0, comma.0, comma.1, 0);
+        b.tick(300);
+        let popup = b.popup().unwrap().clone();
+        assert!(popup.actions);
+        assert_eq!(popup.choices.len(), 3);
+        b.up(0, 400);
+        assert!(b.emoji_panel().is_some(), "the first choice is the emoji panel");
+        assert!(b.take_outputs().is_empty());
+        let back = b.emoji_panel().unwrap().back;
+        tap(&mut b, mid(back), 500);
+        // The hand: one-handed, and back.
+        b.down(0, comma.0, comma.1, 1000);
+        b.tick(1300);
+        let popup = b.popup().unwrap().clone();
+        b.moved(0, popup.rect.x + popup.cell * 2.5, comma.1, 1400);
+        b.up(0, 1500);
+        assert_eq!(b.settings().layout_mode, "right");
+        assert!(b.take_settings_changed());
+    }
+
+    #[test]
+    fn searching_with_the_letters() {
+        let mut b = board(Settings::default());
+        b.open_emoji();
+        let search = b.emoji_panel().unwrap().search;
+        tap(&mut b, mid(search), 0);
+        assert!(b.emoji_panel().is_none(), "the letters are back");
+        assert_eq!(b.emoji_search().unwrap().results[0].0, "😀", "smileys before anything was used");
+        type_word(&mut b, "pizz");
+        assert!(b.take_outputs().is_empty(), "the letters go into the search");
+        let search = b.emoji_search().unwrap();
+        assert_eq!(search.query, "pizz");
+        assert_eq!(search.results[0].0, "🍕");
+        let back = centre(&b, |action| *action == Action::Backspace);
+        tap(&mut b, back, 0);
+        assert_eq!(b.emoji_search().unwrap().query, "piz");
+        let result = b.emoji_search().unwrap().results[0].1;
+        tap(&mut b, mid(result), 0);
+        assert_eq!(sent(&mut b), "🍕");
+        assert!(b.emoji_search().is_none(), "a result ends the search");
+        // Enter ends it too, typing nothing.
+        b.start_emoji_search();
+        let enter = centre(&b, |action| *action == Action::Enter);
+        tap(&mut b, enter, 0);
+        assert!(b.emoji_search().is_none());
+        assert!(b.take_outputs().is_empty());
     }
 }

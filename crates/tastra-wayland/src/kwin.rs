@@ -23,7 +23,7 @@ use tastra_core::lexicon::{import_qt_learning, Paths};
 use tastra_core::reveal::{plasma_duration_ms, Reveal};
 use tastra_core::settings::{Settings, Store};
 use tastra_core::visibility::Visibility;
-use tastra_render::{system_prefers_light, Canvas, Font, Palette, PixelRect, Renderer};
+use tastra_render::{system_prefers_light, Canvas, EmojiFont, Font, Palette, PixelRect, Renderer};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
@@ -221,7 +221,7 @@ impl App {
         board.apply_settings(settings);
         let slide_ms = plasma_duration_ms(&kdeglobals);
         let system_light = system_prefers_light(&kdeglobals);
-        let mut renderer = Renderer::new(font);
+        let mut renderer = Renderer::new(font).with_emoji(EmojiFont::system());
         renderer.set_palette(Palette::from_settings(board.settings(), system_light));
         let reveal = Reveal::new(if board.settings().panel_slide { slide_ms } else { 0 });
         App {

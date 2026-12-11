@@ -3,10 +3,13 @@
 //! Draws the keyboard on the CPU, straight into the pixel format Wayland
 //! shared-memory buffers use, so a finished picture is copied, not converted.
 
+mod emoji;
+mod emoji_panel;
 mod font;
 mod palette;
 mod settings;
 
+pub use emoji::EmojiFont;
 pub use font::Font;
 pub use palette::{system_prefers_light, Palette};
 
@@ -14,7 +17,7 @@ use palette::Rgba;
 use tastra_core::board::Board;
 use tastra_core::geometry::PlacedKey;
 use tastra_core::model::{Action, Shift};
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Rect, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, PixmapPaint, Rect, Stroke, Transform};
 
 /// The keyboard picture in device pixels: `wl_shm` ARGB8888 (bytes B, G, R,
 /// A; premultiplied).
@@ -59,13 +62,33 @@ fn paint(color: Rgba) -> Paint<'static> {
 
 pub struct Renderer {
     font: Option<Font>,
+    /// Colour emoji; without it they are drawn from the outline fonts.
+    emoji: Option<EmojiFont>,
     theme: Palette,
 }
 
 impl Renderer {
     /// Without a font the keys are drawn without letters.
     pub fn new(font: Option<Font>) -> Self {
-        Renderer { font, theme: Palette::default() }
+        Renderer { font, emoji: None, theme: Palette::default() }
+    }
+
+    /// Draws emoji in colour with this font.
+    pub fn with_emoji(mut self, emoji: Option<EmojiFont>) -> Self {
+        self.emoji = emoji;
+        self
+    }
+
+    /// An emoji in colour, centred, about `size` high; false if there is no
+    /// picture for it.
+    fn emoji(&self, pixmap: &mut PixmapMut, text: &str, size: f32, centre: (f32, f32), scale: f32) -> bool {
+        let Some(font) = &self.emoji else { return false };
+        let height = (size * emoji::HEIGHT_PER_SIZE * scale).round() as u32;
+        let Some(picture) = font.picture(text, height) else { return false };
+        let x = (centre.0 * scale - picture.width() as f32 / 2.0).round() as i32;
+        let y = (centre.1 * scale - picture.height() as f32 / 2.0).round() as i32;
+        pixmap.draw_pixmap(x, y, picture.as_ref().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        true
     }
 
     /// The colours to draw with from now on.
@@ -121,6 +144,9 @@ impl Renderer {
         if let Some(screen) = board.settings_screen() {
             return self.settings(&mut pixmap, board, screen, scale);
         }
+        if let Some(panel) = board.emoji_panel() {
+            return self.emoji_panel(&mut pixmap, board, panel, scale);
+        }
         for (index, key) in placement.keys.iter().enumerate() {
             self.key(&mut pixmap, board, key, board.pressed() == Some(index), scale);
         }
@@ -136,6 +162,8 @@ impl Renderer {
         self.background(&mut pixmap, Rect::from_xywh(0.0, 0.0, area.w as f32, area.h as f32)?);
         if let Some(screen) = board.settings_screen() {
             self.settings_header(&mut pixmap, board, screen, scale);
+        } else if let Some(panel) = board.emoji_panel() {
+            self.panel_header(&mut pixmap, board, panel.back, &panel.title, scale);
         } else {
             self.strip(&mut pixmap, board, scale);
         }
@@ -149,6 +177,9 @@ impl Renderer {
         let to_pixels = Transform::from_scale(scale, scale);
         let size = placement.metrics.font_size * 0.78;
         let first = board.chips().first().map_or(0.0, |chip| chip.rect.x);
+        if let Some(search) = board.emoji_search() {
+            return self.search_bar(pixmap, board, search, scale);
+        }
         if let Some(gear) = board.gear() {
             self.icon_in(pixmap, gear, Icon::Gear, self.theme.secondary_text, size * 1.3, scale);
         }
@@ -165,7 +196,9 @@ impl Renderer {
                 continue;
             }
             let ink = if chip.correction { self.theme.accent } else { self.theme.text };
-            if let Some(mut outline) = font.text(&chip.text, size, cx, cy) {
+            if tastra_core::emoji::is_emoji(&chip.text) && self.emoji(pixmap, &chip.text, size * 1.15, (cx, cy), scale) {
+                // drawn in colour
+            } else if let Some(mut outline) = font.text(&chip.text, size, cx, cy) {
                 // A long phrase is drawn smaller, so that it stays in its cell.
                 let room = r.w - 20.0;
                 if outline.bounds().width() > room {
@@ -226,7 +259,7 @@ impl Renderer {
         let right = (((r.x + r.w) * scale).ceil() as u32).min(canvas.width);
         let bottom = (((r.y + r.h) * scale).ceil() as u32).min(canvas.height);
         let area = PixelRect { x, y, w: right - x, h: bottom - y };
-        if board.settings_screen().is_some() {
+        if board.settings_screen().is_some() || board.emoji_panel().is_some() {
             return None;
         }
         // The corners outside the rounded key.
@@ -236,6 +269,9 @@ impl Renderer {
     }
 
     fn text(&self, pixmap: &mut PixmapMut, text: &str, size: f32, centre: (f32, f32), ink: Rgba, to_pixels: Transform) {
+        if tastra_core::emoji::is_emoji(text) && self.emoji(pixmap, text, size, centre, to_pixels.sx) {
+            return;
+        }
         if let Some(outline) = self.font.as_ref().and_then(|font| font.text(text, size, centre.0, centre.1)) {
             pixmap.fill_path(&outline, &paint(ink), FillRule::Winding, to_pixels, None);
         }
@@ -279,6 +315,7 @@ impl Renderer {
             }
             Action::Space => self.text(pixmap, label, metrics.font_size * 0.6, (cx, cy), theme.secondary_text, to_pixels),
             Action::Symbols | Action::SymbolPage => self.text(pixmap, label, metrics.font_size * 0.7, (cx, cy), ink, to_pixels),
+            Action::Emoji(_) | Action::EmojiPanel => self.text(pixmap, label, metrics.font_size * 0.9, (cx, cy), ink, to_pixels),
             Action::Shift | Action::Backspace | Action::Enter | Action::Language => {
                 // Icons are drawn in a box of ±0.5 around the key's centre.
                 let size = metrics.font_size * 1.05;

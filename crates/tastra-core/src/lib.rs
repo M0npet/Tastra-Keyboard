@@ -5,6 +5,8 @@
 
 pub mod board;
 pub mod capsmode;
+pub mod emoji;
+pub mod emoji_panel;
 pub mod engine;
 pub mod geometry;
 pub mod glide;

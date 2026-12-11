@@ -3,15 +3,19 @@
 //! Draws the keyboard to a PNG and times it:
 //! `cargo run --release -p tastra-render --example preview -- out.png [width] [scale] [state]`
 //! where state is `en`, `ru`, `symbols`, `popup`, `typing` (a word being typed),
-//! `settings`, `settings-theme` (scrolled to the theme), `light`, `teal` or `ocean`.
+//! `settings`, `settings-theme` (scrolled to the theme), `light`, `teal`, `ocean`,
+//! `emoji` (the panel), `emoji-tones`, `emoji-search`, `emoji-row` (the row,
+//! the emoji key and an emoji suggested for "pizza"). Emoji from
+//! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
 
 use std::time::Instant;
 
 use tastra_core::board::Board;
 use tastra_core::geometry::Metrics;
+use tastra_core::lexicon::Paths;
 use tastra_core::model::Action;
 use tastra_core::settings::Settings;
-use tastra_render::{Canvas, Font, Palette, Renderer};
+use tastra_render::{Canvas, EmojiFont, Font, Palette, Renderer};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -20,7 +24,13 @@ fn main() {
     let scale: f32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(1.5);
     let state = args.next().unwrap_or_default();
 
-    let mut board = Board::default();
+    let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let emoji_test = std::env::var_os("EMOJI_TEST").map(Into::into).or_else(tastra_core::emoji::system_file);
+    let mut board =
+        Board::new(Paths { emoji: vec![data.join("emoji")], frequency: vec![data.join("frequency")], emoji_test, ..Paths::default() });
+    if state == "emoji-row" {
+        board.apply_settings(Settings { emoji_row: true, show_emoji_key: true, ..Settings::default() });
+    }
     board.resize(width, Metrics::for_screen(width, width * 5 / 8));
     let centre = |board: &Board, action: Action| {
         let rect = board.placement().unwrap().keys.iter().find(|placed| placed.key.action == action).unwrap().rect;
@@ -67,6 +77,28 @@ fn main() {
                 board.up(0, 20);
             }
         }
+        "emoji" | "emoji-tones" => {
+            board.open_emoji();
+            if state == "emoji-tones" {
+                let people = board.emoji_panel().unwrap().categories.iter().find(|(name, _)| *name == "People").unwrap().1;
+                board.down(0, people.x + 5.0, people.y + 5.0, 0);
+                board.up(0, 0);
+                let cell = board.emoji_panel().unwrap().cell(3);
+                board.down(0, cell.x + 5.0, cell.y + 5.0, 0);
+                board.tick(1000);
+            }
+        }
+        "emoji-search" => {
+            board.start_emoji_search();
+            for key in ["h", "e", "a", "r"] {
+                tap(&mut board, Action::Text(key.into()));
+            }
+        }
+        "emoji-row" => {
+            for key in ["p", "i", "z", "z", "a"] {
+                tap(&mut board, Action::Text(key.into()));
+            }
+        }
         _ => {}
     }
     let mut settings = Settings::default();
@@ -83,7 +115,7 @@ fn main() {
         _ => settings.theme = "dark".into(),
     }
 
-    let mut renderer = Renderer::new(Font::system());
+    let mut renderer = Renderer::new(Font::system()).with_emoji(EmojiFont::system());
     renderer.set_palette(Palette::from_settings(&settings, false));
     let placement = board.placement().unwrap();
     let px = |logical: u32| (logical as f32 * scale).round() as u32;

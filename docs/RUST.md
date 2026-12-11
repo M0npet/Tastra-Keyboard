@@ -9,8 +9,8 @@ that the data in `data/` and the Qt tests can be carried over.
 
 | Crate | What it is |
 | --- | --- |
-| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `settings` (the file; `qtsettings` reads the Qt version's), `settings_screen`, `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`), `glide` (path geometry), `hunspell` (libhunspell, loaded with `dlopen`), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no crates. |
-| `crates/tastra-render` | Draws the keyboard on the CPU with tiny-skia, straight into the `wl_shm` pixel format. Letters are glyph outlines from the system font (ttf-parser). |
+| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `settings` (the file; `qtsettings` reads the Qt version's), `settings_screen`, `emoji` (the catalog), `emoji_panel`, `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`), `glide` (path geometry), `hunspell` (libhunspell, loaded with `dlopen`), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no crates. |
+| `crates/tastra-render` | Draws the keyboard on the CPU with tiny-skia, straight into the `wl_shm` pixel format. Letters are glyph outlines from the system font (ttf-parser); emoji are the colour font's PNG pictures, scaled once per size. |
 | `crates/tastra-wayland` | The program `tastra`. One module per kind of compositor: `kwin` (`zwp_input_method_v1` + `zwp_input_panel_v1`). wlroots (`layer-shell` + `input-method-v2`) comes next. |
 
 No UI toolkit. The Wayland side uses `wayland-client` and `wayland-protocols`
@@ -109,8 +109,18 @@ of 2700 valid words per language none changed; glides read 87.1 %.
 - Split, compact left and right keyboards; the number row (the symbol pages
   keep the height, with taller keys).
 
-Not yet: a photo behind the keys, emoji (and the emoji row), clipboard,
-editing panel, voice, Morse, sounds, shortcuts.
+- Emoji: the panel (search field, categories, a grid scrolled with a
+  finger, skin tones on a long press, "ABC" and Backspace), the emoji key,
+  the fast-access row, an emoji suggested for the typed word, Gboard's
+  search typed on the letters, the comma's long press (emoji, settings, one
+  hand). The list is Unicode's `emoji-test.txt` (Arch: `unicode-emoji`;
+  without it the Qt version's ~55), sorted by Unicode's groups; keywords
+  are `data/emoji/<lang>.tsv`. Colour pictures come from Noto Color Emoji
+  (CBDT/PNG; sbix too), the file mapped into memory; sequences (flags,
+  skin tones, families) are shaped by HarfBuzz, loaded with `dlopen`.
+
+Not yet: a photo behind the keys, clipboard, editing panel, voice, Morse,
+sounds, shortcuts.
 
 ## How it stays light
 
@@ -118,8 +128,8 @@ editing panel, voice, Morse, sounds, shortcuts.
   (about 0.04 ms) and copies only that rectangle into the buffer.
 - The slide draws nothing: each frame copies the top rows of the canvas.
 - The event loop sleeps in `poll` with no timeout when nothing moves.
-- Release build: about 1.6 MB, links to libc only; libhunspell is loaded at
-  run time if it is there.
+- Release build: links to libc only; libhunspell and libharfbuzz are
+  loaded at run time if they are there.
 - One language in memory: the lexicon with its Hunspell dictionary takes
   15 MB (en), 29 MB (ru), 44 MB (de), 55 MB (uk); it loads on its own
   thread in 0.2-2 s.
