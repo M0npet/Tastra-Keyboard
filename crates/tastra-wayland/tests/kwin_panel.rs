@@ -414,6 +414,11 @@ impl Harness {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("kdeglobals"), "[KDE]\nAnimationDurationFactor=0.5\n").unwrap();
             std::env::set_var("XDG_CONFIG_HOME", &dir);
+            // No words of this machine: the built-in ones only, and nothing
+            // learned is written outside the test's folder.
+            std::env::set_var("XDG_DATA_HOME", &dir);
+            std::env::set_var("TASTRA_DICTIONARY_DIRS", &dir);
+            std::env::set_var("TASTRA_DATA_DIR", &dir);
         });
 
         let display = Display::<Server>::new().unwrap();
@@ -611,7 +616,8 @@ fn scenario(fractional: bool) {
     h.up(1);
     h.up(2);
     h.until_sent(5);
-    // Landing on one key and sliding to its neighbour types the neighbour.
+    // Landing on one key and sliding to its neighbour reads as no glided
+    // word: a tap that rolled, which types the key it landed on.
     h.down(0, ch('z'));
     h.slide(0, ch('x'));
     h.up(0);
@@ -628,7 +634,7 @@ fn scenario(fractional: bool) {
             text("b"),
             text("h"),
             text("i"),
-            text("x"),
+            text("z"),
             text(" "),
             Sent::Keysym(7, 0xff08, 1),
             Sent::Keysym(7, 0xff08, 0),

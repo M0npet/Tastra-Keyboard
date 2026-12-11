@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The Qt lexicon alone (Qt6 Core and Hunspell), to compare the Rust port with.
+cmake_minimum_required(VERSION 3.21)
+project(tastra-parity CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_AUTOMOC ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+find_package(Qt6 REQUIRED COMPONENTS Core Gui)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(HUNSPELL REQUIRED IMPORTED_TARGET hunspell)
+set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+add_executable(qtprobe probe.cpp ${CORE}/core/locallexicon.cpp ${CORE}/core/languages.cpp ${CORE}/core/glidegeometry.cpp)
+target_include_directories(qtprobe PRIVATE ${CORE})
+target_link_libraries(qtprobe PRIVATE Qt6::Core Qt6::Gui PkgConfig::HUNSPELL)

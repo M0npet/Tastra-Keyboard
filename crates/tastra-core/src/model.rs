@@ -195,6 +195,14 @@ impl Model {
         }
     }
 
+    /// Goes to the language at this place among the enabled ones.
+    pub fn set_current_language(&mut self, index: usize) {
+        if index < self.languages.len() {
+            self.current = index;
+            self.shift = Shift::Lower;
+        }
+    }
+
     pub fn next_language(&mut self) {
         self.current = (self.current + 1) % self.languages.len();
         self.shift = Shift::Lower;
@@ -244,8 +252,17 @@ impl Model {
         }
     }
 
+    /// The languages the globe goes through.
+    pub fn languages(&self) -> &[&'static Language] {
+        &self.languages
+    }
+
     fn letter_rows(&self) -> [&'static str; 3] {
-        let language = self.language();
+        self.rows_of(self.language())
+    }
+
+    /// The three letter rows of a language in its chosen layout.
+    pub fn rows_of(&self, language: &Language) -> [&'static str; 3] {
         self.variants
             .iter()
             .find(|(code, _)| *code == language.code)

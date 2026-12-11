@@ -10,7 +10,10 @@
 //! Not ported yet: glides from the finger's path with their other readings,
 //! wrong-layout detection, touch offsets for corrections.
 
+use std::collections::HashMap;
+
 use crate::capsmode::sentence_caps;
+use crate::glide::Point;
 use crate::lexicon::{capitalize_first, Lexicon};
 
 const MODEL_TAIL: usize = 256;
@@ -138,6 +141,15 @@ fn words_before_cursor(before: &str) -> (String, String) {
     (cs[start..].iter().collect(), previous)
 }
 
+/// How a glided word is cased: Shift before the glide capitalizes it, Caps
+/// Lock writes it in capitals (as for tapped letters); otherwise sentence case.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GlideCase {
+    Auto,
+    Capitalized,
+    AllCaps,
+}
+
 pub struct Engine {
     pub lexicon: Lexicon,
     /// The clock, in milliseconds; the backend sets it before every call.
@@ -165,7 +177,18 @@ pub struct Engine {
     /// The last glided word, as committed, and the context before it.
     glided_word: String,
     word_before_glide: String,
+    /// Gboard: the other readings of the last glide, shown in the strip.
+    glide_alternatives: Vec<String>,
     phrase_suggestion: String,
+    /// Where each letter of `current_word` was touched, relative to the key
+    /// centre in key sizes.
+    touch_offsets: Vec<Point>,
+    /// The enabled languages of another script: for each, this layout's
+    /// letter -> the letter on the same key of that layout.
+    foreign_layouts: Vec<(String, HashMap<char, char>)>,
+    /// The word typed with the wrong layout ("ghbdtn" -> "привет") that
+    /// leads the strip, and its language.
+    layout_suggestion: Option<(String, String)>,
 
     pub suggestions_enabled: bool,
     pub next_word_suggestions: bool,
@@ -248,7 +271,11 @@ impl Default for Engine {
             glide_trace: Vec::new(),
             glided_word: String::new(),
             word_before_glide: String::new(),
+            glide_alternatives: Vec::new(),
             phrase_suggestion: String::new(),
+            touch_offsets: Vec::new(),
+            foreign_layouts: Vec::new(),
+            layout_suggestion: None,
             suggestions_enabled: true,
             next_word_suggestions: true,
             phrase_suggestions: true,
@@ -299,6 +326,11 @@ impl Engine {
     /// The requests since the last call.
     pub fn take_ops(&mut self) -> Vec<Op> {
         std::mem::take(&mut self.out)
+    }
+
+    /// An engine with this lexicon (`Engine::default()` has an in-memory one).
+    pub fn with_lexicon(lexicon: Lexicon) -> Engine {
+        Engine { lexicon, ..Engine::default() }
     }
 
     pub fn set_language(&mut self, code: &str) {
@@ -638,6 +670,12 @@ impl Engine {
     }
 
     pub fn type_letter(&mut self, text: &str) {
+        self.type_letter_at(text, (0.0, 0.0));
+    }
+
+    /// A letter, and where in its key the finger landed: relative to the
+    /// key centre in key sizes (x right, y down, each within ±0.5).
+    pub fn type_letter_at(&mut self, text: &str, touch: Point) {
         if self.lost_word_resumes() {
             // The client threw the composed word away when its text input
             // went off and on: it is composed again, and this letter
@@ -645,10 +683,12 @@ impl Engine {
             self.current_word = self.lost_word.clone();
             self.committed_head = self.lost_head.clone();
             self.composing = true;
+            self.touch_offsets.clear();
         }
         self.lost_word.clear();
         self.lost_head.clear();
         self.drop_glided_word();
+        let word_before = len(&self.current_word);
         self.last_was_double_period = false;
         if text.is_empty() {
             return;
@@ -706,6 +746,10 @@ impl Engine {
         self.sentence_start = false;
         self.sentence_punctuation_pending = false;
         self.last_action_was_space = false;
+        if len(&self.current_word) == word_before + 1 {
+            self.touch_offsets.resize(word_before, (0.0, 0.0));
+            self.touch_offsets.push(touch);
+        }
         self.refresh_suggestions();
     }
 
@@ -1406,6 +1450,10 @@ impl Engine {
         if word.is_empty() || self.sensitive {
             return;
         }
+        if self.glide_alternatives_shown() && self.glide_alternatives.iter().any(|reading| reading == word) {
+            self.replace_glided_word(word);
+            return;
+        }
         self.drop_glided_word();
         self.resumed_word.clear();
         let selected = if first_is_upper(&self.current_word) { capitalize_first(word) } else { self.format_for_sentence(word) };
@@ -1499,7 +1547,10 @@ impl Engine {
 
     fn refresh_phrase_suggestion(&mut self) {
         self.phrase_suggestion.clear();
-        if self.sensitive || !self.suggestions_enabled || !self.phrase_suggestions || !self.recorrection_original.is_empty() {
+        if self.sensitive || !self.suggestions_enabled || !self.phrase_suggestions || self.glide_alternatives_shown() {
+            return;
+        }
+        if self.layout_suggestion.is_some() || !self.recorrection_original.is_empty() {
             return;
         }
         if !self.current_word.is_empty() {
@@ -1555,6 +1606,11 @@ impl Engine {
         if self.current_word.is_empty() && self.pending_word.is_empty() {
             self.committed_head.clear();
         }
+        // Touch offsets follow the word: shorter after Backspace, empty for
+        // a new one.
+        self.touch_offsets.truncate(len(&self.current_word));
+        self.lexicon.set_touch_offsets(&self.touch_offsets);
+        self.layout_suggestion = None;
         // What Space would insert instead of the typed word (shown
         // highlighted in the middle of the strip, as Gboard does).
         self.autocorrect_target.clear();
@@ -1578,16 +1634,51 @@ impl Engine {
             return;
         }
         if self.current_word.is_empty() {
-            self.suggestions = if self.next_word_suggestions { self.lexicon.next_words(&self.context_word(), 3) } else { Vec::new() };
+            self.suggestions = if self.glide_alternatives_shown() {
+                self.glide_alternatives.iter().take(3).cloned().collect()
+            } else if self.next_word_suggestions {
+                self.lexicon.next_words(&self.context_word(), 3)
+            } else {
+                Vec::new()
+            };
             return;
         }
         let mid_word = !self.composing && !self.word_after_cursor.is_empty();
         let whole_word = if mid_word { format!("{}{}", self.current_word, self.word_after_cursor) } else { self.current_word.clone() };
         self.suggestions = self.lexicon.suggestions(&whole_word, &self.context_word(), 3);
-        // Letters that can still become a word are not "unknown".
+        // Letters that can still become a word are not "unknown"; otherwise
+        // cheap lists first and Hunspell (slow on invalid long words) last.
         let still_a_prefix = self.suggestions.iter().any(|s| len(s) > len(&whole_word) && starts_with_ignoring_case(s, &whole_word));
-        self.current_word_known = still_a_prefix || self.lexicon.has_word_cheaply(&self.current_word);
+        self.current_word_known = still_a_prefix
+            || self.lexicon.has_word_cheaply(&self.current_word)
+            || self.lexicon.known_in_companion_language(&self.current_word)
+            || self.lexicon.has_word(&self.current_word);
         self.recorrection_original.clear();
+        // Typed with the wrong layout ("ghbdtn" -> "привет")? Offer the word
+        // of the language whose keys were meant; checked only for unknown
+        // words, and not while the letters may still become a word of this
+        // language ("cer" -> "certain"): measured on the real lists, this
+        // rule and the offensive-word filter remove every false reading of
+        // 6671 English prefixes.
+        if len(&whole_word) >= 3 && !still_a_prefix {
+            for (language, map) in &self.foreign_layouts {
+                let mapped: Option<String> =
+                    whole_word.chars().map(|c| c.to_lowercase().next().and_then(|c| map.get(&c)).copied()).collect();
+                // Cheap lookup first; the validity check only for a real hit.
+                let Some(mut mapped) = mapped.filter(|mapped| self.lexicon.known_in_language(language, mapped)) else { continue };
+                if if mid_word { self.lexicon.has_word(&whole_word) } else { self.current_word_known } {
+                    break;
+                }
+                if first_is_upper(&whole_word) {
+                    mapped = capitalize_first(&mapped);
+                }
+                self.suggestions.retain(|s| *s != mapped);
+                self.suggestions.insert(0, mapped.clone());
+                self.suggestions.truncate(3);
+                self.layout_suggestion = Some((mapped, language.clone()));
+                break;
+            }
+        }
         if !self.composing {
             // Gboard: the cursor back on an autocorrected word offers what
             // was typed.
@@ -1639,6 +1730,7 @@ impl Engine {
         self.last_action_was_space = false;
         self.sentence_punctuation_pending = false;
         self.forget_text_state();
+        self.lexicon.flush_learning();
         self.refresh_suggestions();
     }
 
@@ -1759,6 +1851,35 @@ impl Engine {
         self.refresh_suggestions();
     }
 
+    /// What was learned is on disk when this returns (before the program ends).
+    pub fn save_learning(&mut self) {
+        self.lexicon.flush_learning();
+        self.lexicon.wait_for_learning_writes();
+    }
+
+    /// The letters of the layout's three rows (for corrections by key distance).
+    pub fn set_keyboard_rows(&mut self, rows: &[&str]) {
+        self.lexicon.set_keyboard_rows(rows);
+    }
+
+    /// The other enabled languages of the same script: their words are not
+    /// corrected away.
+    pub fn set_companion_languages(&mut self, codes: &[&str]) {
+        self.lexicon.set_companion_languages(codes);
+    }
+
+    /// The enabled languages of another script, each with this layout's
+    /// letter -> that layout's letter on the same key.
+    pub fn set_foreign_layouts(&mut self, layouts: Vec<(String, HashMap<char, char>)>) {
+        self.foreign_layouts = layouts;
+    }
+
+    /// The suggestion that reads the word in another layout, and the
+    /// language to switch to when it is taken.
+    pub fn layout_suggestion(&self) -> Option<(&str, &str)> {
+        self.layout_suggestion.as_ref().map(|(word, language)| (word.as_str(), language.as_str()))
+    }
+
     /// A glide starts on this key. The word being typed is committed only
     /// once the glide gives a word: a tap that rolled into a short stroke
     /// goes on typing it.
@@ -1801,7 +1922,100 @@ impl Engine {
     }
 
     fn drop_glided_word(&mut self) {
+        self.glide_alternatives.clear();
         self.glided_word.clear();
+    }
+
+    /// The strip shows the other readings of the glide just made.
+    fn glide_alternatives_shown(&self) -> bool {
+        !self.glide_alternatives.is_empty() && self.glided_word_is_last()
+    }
+
+    /// The user picked another reading of the glide.
+    fn replace_glided_word(&mut self, word: &str) {
+        let glided = self.glided_word.clone();
+        self.glide_alternatives.clear();
+        if self.learning {
+            self.lexicon.unlearn_word_with_context(&glided, &self.word_before_glide);
+        }
+        // Nothing happened since the glide (any input, a client reset or an
+        // external edit drops the alternatives), so the text before the
+        // cursor is exactly what was committed: delete it on the text
+        // channel, which stays ordered with the commit (Backspace key
+        // events would not).
+        let held = self.pending_space;
+        let space = if self.space_committed_after_suggestion { " " } else { "" };
+        let committed = format!("{glided}{space}");
+        if held {
+            self.pending_space = false;
+            self.set_preedit_local("");
+        }
+        if !self.delete_own_text(&committed) {
+            for _ in 0..len(&committed) {
+                self.backspace_local(); // no text channel: keys only
+            }
+        }
+        self.commit_local(&format!("{word}{space}"));
+        if held {
+            if self.set_preedit_local(" ") {
+                self.pending_space = true;
+            } else {
+                self.commit_local(" ");
+                self.space_committed_after_suggestion = true;
+            }
+        }
+        self.pending_space_after_word = self.pending_space;
+        self.space_from_suggestion = held || !space.is_empty();
+        self.previous_word = self.word_before_glide.clone();
+        self.current_word = word.to_string();
+        self.finalize_current_word();
+        self.glided_word = word.to_string();
+        self.refresh_suggestions();
+    }
+
+    /// The glide ended, and this was the finger's path (in the coordinates
+    /// of `key_centres`). The best reading is typed like a tapped
+    /// suggestion; the others are offered in the strip. Without a reading
+    /// near the path, the keys the finger passed decide (`end_glide`).
+    pub fn end_glide_path(
+        &mut self,
+        path: &[Point],
+        key_centres: &HashMap<char, Point>,
+        key_width: f64,
+        case: GlideCase,
+    ) -> Option<String> {
+        if self.sensitive {
+            self.glide_trace.clear();
+            return None;
+        }
+        // A word still being typed, or the one the cursor is at the end of,
+        // ends where the glide begins.
+        let context = if !self.current_word.is_empty() && (self.composing || self.word_after_cursor.is_empty()) {
+            bare_word(&self.current_word)
+        } else {
+            self.context_word()
+        };
+        let readings = self.lexicon.decode_glide_path(path, key_centres, key_width, &context, 4);
+        let Some(best) = readings.first() else { return self.end_glide() };
+        self.glide_trace.clear();
+        self.commit_composition();
+        self.prepare_text_for_glided_word();
+        let before = self.context_word();
+        let in_case = |word: &str| match case {
+            GlideCase::AllCaps => word.to_uppercase(),
+            GlideCase::Capitalized => capitalize_first(word),
+            GlideCase::Auto => word.to_string(),
+        };
+        let formatted = if case == GlideCase::Auto { self.format_for_sentence(best) } else { in_case(best) };
+        self.choose_suggestion(&formatted);
+        self.glided_word = formatted.clone();
+        self.word_before_glide = before;
+        // The same case as the glided word ("To" -> "Too").
+        let capital = first_is_upper(&formatted);
+        let others = readings[1..].iter().map(|reading| if capital { capitalize_first(&in_case(reading)) } else { in_case(reading) });
+        self.glide_alternatives = others.filter(|shown| *shown != formatted).collect();
+        self.refresh_suggestions();
+        Some(formatted)
     }
 
     /// The last thing that happened was a glide (nothing typed since).

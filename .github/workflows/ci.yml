@@ -79,7 +79,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install build dependencies
-        run: pacman -Syu --noconfirm --needed git base-devel rust fontconfig ttf-dejavu
+        run: pacman -Syu --noconfirm --needed git base-devel rust fontconfig ttf-dejavu hunspell
       - uses: actions/checkout@v5
       - name: Format
         run: cargo fmt --check

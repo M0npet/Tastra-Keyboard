@@ -14,10 +14,12 @@
 
 use std::error::Error;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use tastra_core::board::{Board, Dirty, Key, Op, KEYSYM_BACKSPACE, KEYSYM_RETURN};
 use tastra_core::geometry::Metrics;
+use tastra_core::lexicon::Paths;
 use tastra_core::reveal::{plasma_duration_ms, Reveal};
 use tastra_core::visibility::Visibility;
 use tastra_render::{Canvas, Font, PixelRect, Renderer};
@@ -73,6 +75,12 @@ pub fn run(conn: Connection) -> Result<(), Box<dyn Error>> {
     app.check_globals()?;
 
     loop {
+        if TERMINATED.load(Ordering::Relaxed) {
+            // Logout or the keyboard being switched: what was learned since
+            // the last save goes to disk first.
+            app.board.engine.save_learning();
+            return Ok(());
+        }
         app.update();
         not_ready_is_fine(queue.flush())?;
         if let Some(guard) = queue.prepare_read() {
@@ -84,6 +92,26 @@ pub fn run(conn: Connection) -> Result<(), Box<dyn Error>> {
             }
         }
         queue.dispatch_pending(&mut app)?;
+    }
+}
+
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn terminated(_signal: libc::c_int) {
+    TERMINATED.store(true, Ordering::Relaxed);
+}
+
+/// SIGTERM, SIGINT and SIGHUP end the loop instead of the process (without
+/// SA_RESTART, so that `poll` returns).
+pub fn watch_for_termination() {
+    // SAFETY: the handler only stores into an atomic, which is
+    // async-signal-safe; the zeroed sigaction has an empty mask and no flags.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = terminated as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
     }
 }
 
@@ -197,7 +225,7 @@ impl App {
             context: None,
             serial: 0,
             kwin_holds_preedit: false,
-            board: Board::default(),
+            board: Board::new(Paths::system()),
             renderer: Renderer::new(font),
             visibility: Visibility::default(),
             reveal: Reveal::new(plasma_duration_ms(&kdeglobals)),

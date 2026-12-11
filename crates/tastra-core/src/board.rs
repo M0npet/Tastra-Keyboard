@@ -6,9 +6,13 @@
 //! the keys do to the text is the typing engine's work. A backend feeds the
 //! board touches and the clock and takes what to send and what to redraw.
 
-use crate::engine::Engine;
+use std::collections::HashMap;
+
+use crate::engine::{Engine, GlideCase};
 pub use crate::engine::{Key, Op};
 use crate::geometry::{Metrics, Placement, Rect};
+use crate::glide::Point;
+use crate::lexicon::{Lexicon, Paths};
 use crate::model::{Action, Model, Shift};
 
 /// X11 keysyms, as `zwp_input_method_context_v1.keysym` wants them.
@@ -41,7 +45,17 @@ struct Held {
     done: bool,
     /// The long press has been looked at.
     asked: bool,
+    /// Where the finger is.
+    at: (f32, f32),
+    /// The letter key the finger came down on and where: it may still
+    /// become a glide.
+    origin: Option<(usize, (f32, f32))>,
+    /// The finger's path, once it glides.
+    glide: Option<Vec<Point>>,
 }
+
+/// A glided path is kept up to this many points.
+const GLIDE_POINTS: usize = 1200;
 
 /// The long-press choices of a key, open above it.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,9 +91,50 @@ pub struct Board {
     held_chip: Option<(i32, usize)>,
     /// Shift is on because a sentence starts, not because it was pressed.
     auto_shift: bool,
+    /// Where in its key the letter about to be typed was touched.
+    touch: Option<Point>,
+    /// When a key was last typed (ms), for the glide start threshold.
+    last_tap: u64,
+    /// Glide typing is off (settings).
+    pub glide_disabled: bool,
 }
 
 impl Board {
+    /// A keyboard that reads its words from these places and keeps what it
+    /// learns there (`Board::default()` knows the built-in words only).
+    pub fn new(paths: Paths) -> Board {
+        let mut board = Board { engine: Engine::with_lexicon(Lexicon::new(paths)), ..Board::default() };
+        board.language_changed();
+        board
+    }
+
+    /// The language or its layout changed: the engine gets the language,
+    /// the rows of its keys, and what the other enabled languages are for.
+    pub fn language_changed(&mut self) {
+        let language = self.model.language();
+        let rows = self.model.rows_of(language);
+        self.engine.set_language(language.code);
+        self.engine.set_keyboard_rows(&rows);
+        let mut layouts = Vec::new();
+        let mut companions = Vec::new();
+        for other in self.model.languages().iter().filter(|other| other.code != language.code) {
+            let mut map = HashMap::new();
+            for (here, there) in rows.iter().zip(self.model.rows_of(other)) {
+                map.extend(here.chars().zip(there.chars()).filter(|(a, b)| a != b));
+            }
+            // Same-script languages (en/de, ru/uk) share most keys: only a
+            // different script makes a meaningful wrong-layout reading;
+            // typed words of a same-script language are left alone.
+            if map.len() >= 15 {
+                layouts.push((other.code.to_string(), map));
+            } else {
+                companions.push(other.code);
+            }
+        }
+        self.engine.set_foreign_layouts(layouts);
+        self.engine.set_companion_languages(&companions);
+    }
+
     /// Lays the keys out for a panel of this width.
     pub fn resize(&mut self, width: u32, metrics: Metrics) {
         let placement = Placement::new(&self.model.layout(), width, metrics);
@@ -199,7 +254,8 @@ impl Board {
             return;
         }
         let Some(key) = self.placement.as_ref().and_then(|p| p.hit(x, y)) else { return };
-        let mut held = Held { pointer, key, since: now, repeat: None, done: false, asked: false };
+        let origin = self.glide_letter(key).map(|_| (key, (x, y)));
+        let mut held = Held { pointer, key, since: now, repeat: None, done: false, asked: false, at: (x, y), origin, glide: None };
         if self.action(key) == Some(Action::Backspace) {
             self.engine.backspace();
             self.after_engine();
@@ -229,13 +285,23 @@ impl Board {
             }
             return;
         }
-        let old = held.key;
+        held.at = (x, y);
+        let (old, origin) = (held.key, held.origin);
         let new = self.placement.as_ref().and_then(|p| p.hit(x, y));
+        if held.glide.is_some() {
+            return self.glide_on(new, x, y);
+        }
+        if let Some((start_key, start)) = origin {
+            if (x - start.0).hypot(y - start.1) > self.glide_start_distance(start_key, now) {
+                return self.begin_glide(start_key, start, new, x, y);
+            }
+        }
         if new == Some(old) {
             return;
         }
         // On another key: that one counts, from now.
-        self.held = new.map(|key| Held { pointer, key, since: now, repeat: None, done: false, asked: false });
+        self.held =
+            new.map(|key| Held { pointer, key, since: now, repeat: None, done: false, asked: false, at: (x, y), origin, glide: None });
         self.mark(old);
         if let Some(key) = new {
             self.mark(key);
@@ -246,7 +312,16 @@ impl Board {
         self.engine.now = now as i64;
         if let Some((_, chip)) = self.held_chip.take_if(|(held, _)| *held == pointer) {
             let text = self.chips[chip].text.clone();
+            // A word read in another layout ("ghbdtn" -> "привет"): typing
+            // goes on in the language that was meant.
+            let switch_to = self.engine.layout_suggestion().filter(|(word, _)| *word == text).map(|(_, language)| language.to_string());
             self.engine.choose_suggestion(&text);
+            if let Some(position) = switch_to.and_then(|code| self.model.languages().iter().position(|language| language.code == code)) {
+                self.engine.commit_composition(); // the held space stays
+                self.model.set_current_language(position);
+                self.language_changed();
+                self.relayout();
+            }
             self.after_engine();
         } else if self.held.as_ref().is_some_and(|held| held.pointer == pointer) {
             self.finish();
@@ -268,11 +343,104 @@ impl Board {
     fn finish(&mut self) {
         let Some(held) = self.held.take() else { return };
         self.mark(held.key);
+        self.last_tap = self.engine.now as u64;
         if let Some(popup) = self.popup.take() {
             self.dirty = Dirty::All;
             self.type_text(&popup.choices[popup.selected]);
+        } else if let (Some(path), Some((start_key, start))) = (&held.glide, held.origin) {
+            self.end_glide(path, start_key, start);
         } else if !held.done {
+            self.touch = self.touch_offset(held.key, held.at);
             self.type_key(held.key);
+            self.touch = None;
+        }
+    }
+
+    /// Where in the key the finger was, relative to its centre in key sizes.
+    fn touch_offset(&self, key: usize, at: (f32, f32)) -> Option<Point> {
+        let rect = self.placement.as_ref()?.keys.get(key)?.rect;
+        let offset = |at: f32, start: f32, size: f32| f64::from(((at - start) / size - 0.5).clamp(-0.5, 0.5));
+        Some((offset(at.0, rect.x, rect.w), offset(at.1, rect.y, rect.h)))
+    }
+
+    /// The letter of a key a glide can pass.
+    fn glide_letter(&self, key: usize) -> Option<char> {
+        if self.glide_disabled || self.model.symbols_active() {
+            return None;
+        }
+        let Action::Text(text) = self.action(key)? else { return None };
+        let mut letters = text.chars().flat_map(char::to_lowercase);
+        letters.next().filter(|letter| letter.is_alphabetic() && letters.next().is_none())
+    }
+
+    /// A glide starts after the finger moved half a key (nearly a whole one
+    /// right after typing, as LatinIME's dynamic gesture threshold): a tap
+    /// that rolls a little on the key stays a tap.
+    fn glide_start_distance(&self, key: usize, now: u64) -> f32 {
+        let width = self.placement.as_ref().and_then(|p| p.keys.get(key)).map_or(0.0, |placed| placed.rect.w);
+        let recent = now.saturating_sub(self.last_tap) < 500;
+        (width * if recent { 0.9 } else { 0.5 }).max(18.0)
+    }
+
+    fn begin_glide(&mut self, start_key: usize, start: (f32, f32), over: Option<usize>, x: f32, y: f32) {
+        let Some(letter) = self.glide_letter(start_key) else { return };
+        self.engine.begin_glide(letter);
+        if self.popup.take().is_some() {
+            self.dirty = Dirty::All;
+        }
+        if let Some(held) = &mut self.held {
+            let shown = std::mem::replace(&mut held.key, start_key);
+            held.asked = true; // no long press while gliding
+            held.glide = Some(vec![(f64::from(start.0), f64::from(start.1))]);
+            self.mark(shown);
+            self.mark(start_key);
+        }
+        self.glide_on(over, x, y);
+    }
+
+    fn glide_on(&mut self, over: Option<usize>, x: f32, y: f32) {
+        if let Some(path) = self.held.as_mut().and_then(|held| held.glide.as_mut()).filter(|path| path.len() < GLIDE_POINTS) {
+            path.push((f64::from(x), f64::from(y)));
+        }
+        if let Some(letter) = over.and_then(|key| self.glide_letter(key)) {
+            self.engine.glide_through(letter);
+        }
+    }
+
+    fn end_glide(&mut self, path: &[Point], start_key: usize, start: (f32, f32)) {
+        let Some(placement) = &self.placement else { return };
+        // Centres of the letter keys, in the path's coordinates.
+        let mut centres = HashMap::new();
+        let mut key_width = f64::INFINITY;
+        for (index, placed) in placement.keys.iter().enumerate() {
+            if let Some(letter) = self.glide_letter(index) {
+                let rect = placed.rect;
+                centres.insert(letter, (f64::from(rect.x + rect.w / 2.0), f64::from(rect.y + rect.h / 2.0)));
+                key_width = key_width.min(f64::from(rect.w));
+            }
+        }
+        // Shift before the glide capitalizes the word, Caps Lock writes it
+        // in capitals (as for tapped letters); otherwise sentence case.
+        let case = match self.model.shift {
+            Shift::Lock => GlideCase::AllCaps,
+            Shift::Once if !self.auto_shift => GlideCase::Capitalized,
+            _ => GlideCase::Auto,
+        };
+        // The path decides (LatinIME-style); the keys passed are the fallback.
+        if self.engine.end_glide_path(path, &centres, key_width, case).is_some() {
+            if self.model.shift == Shift::Once {
+                self.model.consume_shift_after_letter();
+                self.auto_shift = false;
+                self.relayout();
+            }
+            self.after_engine();
+        } else if crate::glide::length(path) < key_width * 1.2 {
+            // Nothing read from a short stroke: it was a tap that rolled.
+            self.touch = self.touch_offset(start_key, start);
+            self.type_key(start_key);
+            self.touch = None;
+        } else {
+            self.after_engine();
         }
     }
 
@@ -280,7 +448,7 @@ impl Board {
     /// rest ends it.
     fn type_text(&mut self, text: &str) {
         if text.chars().next().is_some_and(char::is_alphabetic) {
-            self.engine.type_letter(text);
+            self.engine.type_letter_at(text, self.touch.take().unwrap_or((0.0, 0.0)));
         } else {
             self.engine.type_text(text);
         }
@@ -316,7 +484,7 @@ impl Board {
                 // The word being typed stays, as on a focus change.
                 self.engine.commit_composition();
                 self.model.next_language();
-                self.engine.set_language(self.model.language().code);
+                self.language_changed();
                 self.relayout();
             }
         }
@@ -484,10 +652,19 @@ mod tests {
         assert_eq!(b.take_outputs(), [text("h")], "typed when the second thumb lands");
         b.up(1, 0);
         b.up(2, 0);
+        // A short slide over letters is a tap that rolled (it reads as no
+        // word): the key it began on is typed, as in the Qt version.
         b.down(0, z.0, z.1, 20);
         b.moved(0, x.0, x.1, 30);
         b.up(0, 0);
-        assert_eq!(b.take_outputs(), [text("i"), text("x")]);
+        assert_eq!(b.take_outputs(), [text("i"), text("z")]);
+        // Without glide typing the key under the finger counts.
+        b.glide_disabled = true;
+        b.down(0, z.0, z.1, 20);
+        b.moved(0, x.0, x.1, 30);
+        b.up(0, 0);
+        assert_eq!(b.take_outputs(), [text("x")]);
+        b.glide_disabled = false;
         // A cancelled touch types nothing.
         b.down(0, z.0, z.1, 40);
         b.cancel();
@@ -747,5 +924,101 @@ mod typing_tests {
         type_keys(&mut b, "teh ", &mut now);
         assert_eq!(b.take_outputs(), [commit("t"), commit("e"), commit("h"), commit(" ")]);
         assert!(b.chips().is_empty());
+    }
+
+    /// The bundled word lists (no Hunspell), loaded.
+    fn board_with_words() -> Board {
+        let data = |name: &str| vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")).join(name)];
+        let mut board = Board::new(Paths { frequency: data("frequency"), blocklist: data("blocklist"), ..Paths::default() });
+        assert!(board.engine.lexicon.wait_for_dictionary(None));
+        board.resize(1707, Metrics::LANDSCAPE);
+        board.new_field();
+        board.set_surrounding("", 0, 0, 0);
+        board.take_outputs();
+        board
+    }
+
+    fn key_centre(board: &Board, letter: char) -> (f32, f32) {
+        let placed = &board.placement().unwrap().keys;
+        let rect = placed
+            .iter()
+            .find(|placed| matches!(&placed.key.action, Action::Text(text) if text.to_lowercase() == letter.to_string()))
+            .unwrap()
+            .rect;
+        (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    }
+
+    /// The finger goes from key to key in small steps.
+    fn glide(board: &mut Board, word: &str, now: &mut u64) {
+        let corners: Vec<(f32, f32)> = word.chars().map(|letter| key_centre(board, letter)).collect();
+        *now += 1000;
+        board.down(0, corners[0].0, corners[0].1, *now);
+        for pair in corners.windows(2) {
+            for step in 1..=12 {
+                let t = step as f32 / 12.0;
+                *now += 8;
+                board.moved(0, pair[0].0 + (pair[1].0 - pair[0].0) * t, pair[0].1 + (pair[1].1 - pair[0].1) * t, *now);
+            }
+        }
+        board.up(0, *now);
+    }
+
+    #[test]
+    fn a_glide_writes_a_word_and_offers_its_other_readings() {
+        let mut b = board_with_words();
+        let mut now = 0;
+        glide(&mut b, "hello", &mut now);
+        // The sentence starts with a capital; the space after it is held.
+        assert_eq!(b.take_outputs(), [commit("Hello"), preedit(" ")]);
+        assert_eq!(b.model.shift, Shift::Lower, "the capital was used");
+        glide(&mut b, "to", &mut now);
+        assert_eq!(b.take_outputs(), [commit(" "), commit("to"), preedit(" ")]);
+        assert!(b.chips().iter().any(|chip| chip.text == "too"), "{:?}", b.chips());
+        // One Backspace takes the glided word back.
+        tap(&mut b, |a| *a == Action::Backspace, now + 500);
+        // (The empty commit makes GTK read its text again before deleting.)
+        assert_eq!(b.take_outputs(), [preedit(""), commit(""), Op::Delete { before: 2, after: 0 }]);
+        // Caps Lock writes the glided word in capitals.
+        tap(&mut b, |a| *a == Action::Shift, now + 1000);
+        tap(&mut b, |a| *a == Action::Shift, now + 1100);
+        now += 2000;
+        glide(&mut b, "you", &mut now);
+        assert_eq!(b.take_outputs(), [commit("YOU"), preedit(" ")]);
+    }
+
+    #[test]
+    fn a_tap_that_rolls_is_still_a_tap_and_the_touch_point_is_passed_on() {
+        let mut b = board_with_words();
+        let (h, width) = (key_centre(&b, 'h'), b.placement().unwrap().keys[0].rect.w);
+        // A third of a key: not a glide yet.
+        b.down(0, h.0, h.1, 1000);
+        b.moved(0, h.0 + width * 0.33, h.1, 1010);
+        b.up(0, 1020);
+        assert_eq!(b.take_outputs(), [commit("H")]);
+        // Right after a key the finger must move further for a glide (0.9
+        // of a key): this slide stays on the key and types it.
+        b.down(0, h.0 - width * 0.3, h.1, 1100);
+        b.moved(0, h.0 + width * 0.4, h.1, 1110);
+        b.up(0, 1120);
+        assert_eq!(b.take_outputs(), [preedit("h")]);
+    }
+
+    #[test]
+    fn a_word_typed_in_the_wrong_layout_is_offered_in_the_right_one() {
+        let mut b = board_with_words();
+        b.engine.lexicon.preload_foreign_words("ru");
+        // Not at the start of an empty paragraph: there the first letter is
+        // committed at once and only words beginning with it are offered.
+        b.set_surrounding("ok ", 3, 3, 0);
+        let mut now = 0;
+        type_keys(&mut b, "ghbdtn", &mut now);
+        assert_eq!(b.take_outputs().last(), Some(&preedit("ghbdtn")));
+        let chip = b.chips().iter().find(|chip| chip.text == "привет").unwrap_or_else(|| panic!("{:?}", b.chips())).rect;
+        b.down(0, chip.x + chip.w / 2.0, chip.y + chip.h / 2.0, now + 500);
+        b.up(0, now + 510);
+        // The word replaces what was typed; typing goes on in Russian.
+        assert_eq!(b.take_outputs(), [commit("привет"), preedit(" "), commit(" ")]);
+        assert_eq!(b.model.language().code, "ru");
+        assert_eq!(b.engine.language(), "ru");
     }
 }

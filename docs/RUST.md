@@ -9,7 +9,7 @@ that the data in `data/` and the Qt tests can be carried over.
 
 | Crate | What it is |
 | --- | --- |
-| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`, in progress), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no dependencies. |
+| `crates/tastra-core` | Keyboard logic: `model` (languages, layouts, Shift, symbols, long-press choices), `board` (touches, held keys, repeat, automatic Shift, the strip of suggestions), `engine` (what typing does to the text: composing, corrections, held spaces; port of `typingengine.cpp`), `lexicon` (words; port of `locallexicon.cpp`), `glide` (path geometry), `hunspell` (libhunspell, loaded with `dlopen`), `capsmode`, `geometry`, the slide, when the panel shows. No Wayland, no pixels, no crates. |
 | `crates/tastra-render` | Draws the keyboard on the CPU with tiny-skia, straight into the `wl_shm` pixel format. Letters are glyph outlines from the system font (ttf-parser). |
 | `crates/tastra-wayland` | The program `tastra`. One module per kind of compositor: `kwin` (`zwp_input_method_v1` + `zwp_input_panel_v1`). wlroots (`layer-shell` + `input-method-v2`) comes next. |
 
@@ -29,7 +29,7 @@ two KWin protocols, and without it the program links only to libc.
 - Long press: the key's choices (digits and symbols by place, ß ё ґ, accented
   letters, punctuation on the full stop); slide to pick. Hints in the corners.
 - Backspace deletes on touch and repeats while held.
-- Touch (two-thumb rollover, sliding to a neighbour) and mouse.
+- Touch (two-thumb rollover) and mouse.
 - The slide in and out, as in 0.7.22: 200 ms times Plasma's animation speed,
   the application rises with the panel; 250 ms of grace before hiding.
 - Typing as in the Qt version (`engine`): the word being typed is composed
@@ -42,17 +42,48 @@ two KWin protocols, and without it the program links only to libc.
 - The strip above the keys: completions of the word, what Space will make of
   it (in the accent colour, in the middle), the next word, the phrase the
   user habitually types next. Tap to take one.
-- Words so far: the built-in core words and typos of en/de/uk/ru and what
-  the user typed in this run (kept in memory only).
+- Words (`lexicon`, the whole of `locallexicon.cpp`): Hunspell says what a
+  word is; the bundled frequency lists give completions and how sure a
+  correction is, the bundled word pairs the next word. Corrections by
+  LatinIME's error model: swapped, doubled and left-out letters, slips to a
+  neighbouring key weighted by where in the key the finger landed, several
+  slips in one word, left-out apostrophes and accents ("dont", "uber",
+  "strasse"), two words run together ("ofthe", "thisnis"). Words of
+  another enabled language of the same script are left alone; a word typed
+  in the wrong layout ("ghbdtn") is offered in the right one and switches
+  the language. The personal dictionary file, the block list, forgetting a
+  suggestion.
+- What is learned (words, pairs, the personal dictionary) is kept in
+  `~/.local/share/tastra/learned/<lang>.tsv`, written off the typing thread
+  every 16 words, on leaving a field, on a language change and on SIGTERM.
+- Glide typing: the finger's path against each word's ideal path
+  (SHARK2 / LatinIME style); the other readings are offered in the strip,
+  one Backspace erases the glided word. A glide starts after half a key
+  (0.9 of a key right after typing); a short slide that reads as no word
+  types the key it began on.
+
+Where the words come from: `TASTRA_DATA_DIR`, then `../share/tastra` next to
+the program, `~/.local/share/tastra`, `/usr/share/tastra` (each with
+`frequency/`, `bigrams/`, `blocklist/`); dictionaries from
+`TASTRA_DICTIONARY_DIRS` or `~/.local/share/tastra/dictionaries`,
+`/usr/share/hunspell`, `/usr/share/myspell/dicts`. Without libhunspell or a
+dictionary the keyboard still completes and predicts, but corrects only the
+built-in typos.
 
 The engine is tested against a model of a GTK 3 / Firefox text field behind
 KWin (`crates/tastra-core/tests/clientsim.rs`, port of `tst_clientsim.cpp`):
-13 of its 15 scenarios; the other two wait for the glide decoder and the
-voice command parser.
+14 of its 15 scenarios; the last waits for the voice command parser.
 
-Not yet: frequency lists and bundled word pairs, the spelling dictionary,
-corrections by key distance, storing what was learned, swipe typing from the
-finger's path, wrong-layout detection, emoji, clipboard, editing panel,
+The lexicon answers exactly as the Qt one: 36 000 typing cases (Space, the
+preview, the strip, next words; en, de, ru, uk with Hunspell) and 2400
+glides gave the same output in both (`tools/parity`). Measured with
+`cargo run --release -p tastra-core --example eval` (LibreOffice
+dictionaries): typos from noisy taps corrected 91.8-93.7 %, wrongly
+0.35-0.64 %; two words without the space split in 96-98 % (German 67 %);
+of 2700 valid words per language none changed; glides read 87.1 %.
+
+Not yet: the gesture trail, moving what the Qt version learned over,
+emoji, clipboard, editing panel,
 voice, settings and their storage (languages, layouts, themes), split and
 one-handed layouts, Morse, sounds, interface translations.
 
@@ -62,7 +93,11 @@ one-handed layouts, Morse, sounds, interface translations.
   (about 0.04 ms) and copies only that rectangle into the buffer.
 - The slide draws nothing: each frame copies the top rows of the canvas.
 - The event loop sleeps in `poll` with no timeout when nothing moves.
-- Release build: about 1 MB, links to libc only.
+- Release build: about 1.6 MB, links to libc only; libhunspell is loaded at
+  run time if it is there.
+- One language in memory: the lexicon with its Hunspell dictionary takes
+  15 MB (en), 29 MB (ru), 44 MB (de), 55 MB (uk); it loads on its own
+  thread in 0.2-2 s.
 
 ## Build, test, try
 

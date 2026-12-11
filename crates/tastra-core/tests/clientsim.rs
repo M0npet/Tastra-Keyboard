@@ -25,7 +25,9 @@
 //! command parser): aGlidedWordCanBeSwappedAndErased,
 //! voiceEditsChangeTheTextBeforeTheCursor.
 
-use tastra_core::engine::{Engine, Key, Op};
+mod common;
+
+use tastra_core::engine::{Engine, GlideCase, Key, Op};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Echo {
@@ -68,7 +70,10 @@ struct Session {
 
 impl Session {
     fn new(echo: Echo) -> Session {
-        let mut engine = Engine::default();
+        Session::with_engine(echo, Engine::default())
+    }
+
+    fn with_engine(echo: Echo, mut engine: Engine) -> Session {
         engine.now = 100_000;
         let (field, cache, gtk_surrounding) = Default::default();
         let mut session = Session { engine, echo, field, preedit: String::new(), bad_deletes: 0, cache, gtk_surrounding };
@@ -676,5 +681,34 @@ fn a_glide_right_after_a_word_or_a_period_gets_a_space() {
         }
         assert!(s.glide("the").is_some(), "{name}");
         assert_eq!(s.visible(), expected, "{name}");
+    }
+}
+
+/// Gboard: the other readings of a glide are offered in the strip, one tap
+/// swaps the word, one Backspace erases it; on an empty field Firefox's
+/// cache has no text at all yet when the glided word is deleted again.
+#[test]
+fn a_glided_word_can_be_swapped_and_erased() {
+    for (echo, underline) in [(Echo::Current, true), (Echo::Lagging, true), (Echo::Current, false), (Echo::Lagging, false)] {
+        let mut s = Session::with_engine(echo, Engine::with_lexicon(common::lexicon("en")));
+        s.engine.auto_capitalization = false;
+        s.engine.set_composition_enabled(underline);
+        s.set_text("");
+        let centres = common::centres("en");
+        let path = common::path_for("too", &centres, 0.0, 3);
+        let glide = |s: &mut Session| s.act(|e| drop(e.end_glide_path(&path, &centres, common::KEY_WIDTH, GlideCase::Auto)));
+        glide(&mut s);
+        assert_eq!(s.visible(), "to ");
+        assert!(s.engine.suggestions().contains(&"too".to_string()), "{:?}", s.engine.suggestions());
+        s.choose("too");
+        assert_eq!(s.visible(), "too ");
+        s.act(Engine::backspace);
+        assert_eq!(s.visible(), "");
+        glide(&mut s);
+        s.act(Engine::space);
+        glide(&mut s);
+        s.act(Engine::backspace);
+        assert_eq!(s.visible(), "to ");
+        assert_eq!(s.bad_deletes, 0, "{echo:?} underline {underline}");
     }
 }
