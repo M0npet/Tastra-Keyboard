@@ -164,7 +164,14 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   sound; a thread writes the samples, the stream closes after 5 quiet
   seconds. Without the library the settings do not offer it.
 
-Not yet: a photo behind the keys, voice, resize.
+- Background photo (Gboard "My themes", the Qt version's): the newest 30
+  JPEG and PNG pictures of the pictures folder (`XDG_PICTURES_DIR`, else
+  `~/Pictures`) to choose from in the settings, and its brightness. PNG is
+  decoded by tiny-skia, JPEG by libturbojpeg (Arch package
+  `libjpeg-turbo`) loaded with `dlopen`, at the smallest eighth that
+  covers the panel; the picture is cut to fill it once and kept.
+
+Not yet: voice, resize.
 
 ## How it stays light
 

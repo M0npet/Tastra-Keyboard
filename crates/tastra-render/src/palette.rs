@@ -25,7 +25,7 @@ impl Rgba {
         Rgba(self.0, self.1, self.2, 255)
     }
 
-    fn with_alpha(self, alpha: f32) -> Rgba {
+    pub(crate) fn with_alpha(self, alpha: f32) -> Rgba {
         Rgba(self.0, self.1, self.2, (alpha * 255.0).round() as u8)
     }
 
@@ -111,6 +111,9 @@ pub struct Palette {
     pub selected: Rgba,
     /// Top and bottom of a gradient behind the keys.
     pub gradient: Option<(Rgba, Rgba)>,
+    /// A picture behind the keys: its file, how much darker (lighter in a
+    /// light theme) in percent, and whether the theme is light.
+    pub photo: Option<(std::path::PathBuf, u32, bool)>,
     /// Keys have a thin border.
     pub borders: bool,
 }
@@ -134,7 +137,11 @@ impl Palette {
             .iter()
             .find(|(name, _, _)| *name == settings.theme_gradient)
             .and_then(|(_, top, bottom)| Some((Rgba::parse(top)?, Rgba::parse(bottom)?)));
-        let over = |color: Rgba, alpha: f32| if gradient.is_some() { color.with_alpha(alpha) } else { color };
+        // A deleted picture: the plain theme (the Qt version's).
+        let photo = tastra_core::settings::url_path(&settings.theme_image)
+            .filter(|path| path.is_file())
+            .map(|path| (path, settings.theme_image_dim.min(60), light));
+        let over = |color: Rgba, alpha: f32| if gradient.is_some() || photo.is_some() { color.with_alpha(alpha) } else { color };
         let pick = |light_value: u32, amoled_value: u32, dark_value: u32| {
             if light {
                 light_value
@@ -167,6 +174,7 @@ impl Palette {
                 None => Rgba::hex(if light { 0xd2e3fc } else { 0x465c78 }),
             },
             gradient,
+            photo,
             borders: settings.key_borders,
         }
     }

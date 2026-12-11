@@ -9,6 +9,7 @@ mod emoji;
 mod emoji_panel;
 mod font;
 mod palette;
+mod photo;
 mod settings;
 
 pub use emoji::EmojiFont;
@@ -65,9 +66,17 @@ fn paint(color: Rgba) -> Paint<'static> {
 /// Pictures of copied images by (their bytes' address, height in pixels).
 type Thumbnails = std::cell::RefCell<std::collections::HashMap<(usize, u32), Option<std::rc::Rc<tiny_skia::Pixmap>>>>;
 
+/// The background picture for a panel size, with what it was made for.
+type PhotoCache = std::cell::RefCell<Option<((std::path::PathBuf, u32, bool, u32, u32), Option<std::rc::Rc<tiny_skia::Pixmap>>)>>;
+/// Pictures of the settings' background choices by (file, width, height).
+type PhotoThumbnails =
+    std::cell::RefCell<std::collections::HashMap<(std::path::PathBuf, u32, u32), Option<std::rc::Rc<tiny_skia::Pixmap>>>>;
+
 pub struct Renderer {
     font: Option<Font>,
     thumbnails: Thumbnails,
+    photo: PhotoCache,
+    photo_thumbnails: PhotoThumbnails,
     /// Colour emoji; without it they are drawn from the outline fonts.
     emoji: Option<EmojiFont>,
     theme: Palette,
@@ -76,7 +85,14 @@ pub struct Renderer {
 impl Renderer {
     /// Without a font the keys are drawn without letters.
     pub fn new(font: Option<Font>) -> Self {
-        Renderer { font, thumbnails: Thumbnails::default(), emoji: None, theme: Palette::default() }
+        Renderer {
+            font,
+            thumbnails: Thumbnails::default(),
+            photo: PhotoCache::default(),
+            photo_thumbnails: PhotoThumbnails::default(),
+            emoji: None,
+            theme: Palette::default(),
+        }
     }
 
     /// Draws emoji in colour with this font.
@@ -97,6 +113,38 @@ impl Renderer {
         true
     }
 
+    /// The background picture, decoded once for the panel's size and made
+    /// darker (lighter in a light theme) as the settings ask.
+    fn photo_for(&self, width: u32, height: u32) -> Option<std::rc::Rc<tiny_skia::Pixmap>> {
+        let (path, dim, light) = self.theme.photo.clone()?;
+        let key = (path, dim, light, width, height);
+        let mut cache = self.photo.borrow_mut();
+        if cache.as_ref().is_none_or(|(have, _)| *have != key) {
+            let picture = photo::decode(&key.0, width, height).map(|mut picture| {
+                if dim > 0 {
+                    let shade = if light { Rgba(255, 255, 255, 255) } else { Rgba(0, 0, 0, 255) };
+                    let veil = paint(shade.with_alpha(dim as f32 / 100.0));
+                    if let Some(all) = Rect::from_xywh(0.0, 0.0, width as f32, height as f32) {
+                        picture.fill_rect(all, &veil, Transform::identity(), None);
+                    }
+                }
+                std::rc::Rc::new(picture)
+            });
+            *cache = Some((key, picture));
+        }
+        cache.as_ref().and_then(|(_, picture)| picture.clone())
+    }
+
+    /// A background choice's picture, `width` × `height` device pixels.
+    fn photo_thumbnail(&self, path: &std::path::Path, width: u32, height: u32) -> Option<std::rc::Rc<tiny_skia::Pixmap>> {
+        let key = (path.to_path_buf(), width, height);
+        let mut cache = self.photo_thumbnails.borrow_mut();
+        if cache.len() > 60 {
+            cache.clear();
+        }
+        cache.entry(key).or_insert_with(|| photo::decode(path, width, height).map(std::rc::Rc::new)).clone()
+    }
+
     /// The colours to draw with from now on.
     pub fn set_palette(&mut self, palette: Palette) {
         self.theme = palette;
@@ -109,6 +157,18 @@ impl Renderer {
     /// The panel's background behind a rectangle of device pixels: the
     /// gradient of the theme, or its colour.
     fn background(&self, pixmap: &mut PixmapMut, area: Rect) {
+        if let Some(photo) = self.photo_for(pixmap.width(), pixmap.height()) {
+            let shader = tiny_skia::Pattern::new(
+                photo.as_ref().as_ref(),
+                tiny_skia::SpreadMode::Pad,
+                tiny_skia::FilterQuality::Nearest,
+                1.0,
+                Transform::identity(),
+            );
+            let paint = Paint { shader, anti_alias: false, ..Paint::default() };
+            pixmap.fill_rect(area, &paint, Transform::identity(), None);
+            return;
+        }
         let height = pixmap.height() as f32;
         match self.theme.gradient {
             Some((top, bottom)) => {

@@ -9,7 +9,8 @@
 //! the emoji key and an emoji suggested for "pizza"), `editing` (the text-editing
 //! panel), `image-chip` (a fresh `$CLIP_PNG` in the strip), `toolbar` (every
 //! toolbar button), `morse` (the Morse layout with "•—" keyed),
-//! `key-preview` ("e" held), `word-entry` (adding a word), `settings-dictionary` (the personal dictionary and shortcuts); `typing` shows ••• after the words. Emoji from
+//! `key-preview` ("e" held), `photo` and `settings-photo` (pictures from
+//! `$PICTURES`), `word-entry` (adding a word), `settings-dictionary` (the personal dictionary and shortcuts); `typing` shows ••• after the words. Emoji from
 //! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
 
 use std::time::Instant;
@@ -137,6 +138,29 @@ fn main() {
             let (x, y) = centre(&board, Action::Text("e".into()));
             board.down(0, x, y, 0);
         }
+        "photo" | "settings-photo" => {
+            // Pictures from $PICTURES (a folder), the newest behind the keys.
+            board.pictures_folder = std::env::var_os("PICTURES").map(Into::into);
+            let folder = board.pictures_folder.clone().unwrap_or_else(tastra_core::settings::pictures_folder);
+            if let Some(first) = tastra_core::settings::picture_files(&folder).first() {
+                board.apply_settings(Settings {
+                    theme_image: tastra_core::settings::file_url(first),
+                    theme_image_dim: 20,
+                    ..board.settings().clone()
+                });
+            }
+            if state == "settings-photo" {
+                let gear = board.gear().unwrap();
+                board.down(0, gear.x + 5.0, gear.y + 5.0, 0);
+                board.up(0, 0);
+                let screen = board.settings_screen().unwrap();
+                let row = screen.rows.iter().find(|row| matches!(row.kind, tastra_core::settings_screen::RowKind::Photos(_))).unwrap();
+                let dy = row.y - 80.0;
+                board.down(0, 500.0, 400.0, 0);
+                board.moved(0, 500.0, 400.0 - dy, 0);
+                board.up(0, 0);
+            }
+        }
         "word-entry" => {
             board.start_word_entry();
             for key in ["o", "l", "d", "e", "n"] {
@@ -174,6 +198,7 @@ fn main() {
             settings.theme = "dark".into();
             settings.theme_gradient = "ocean".into();
         }
+        "photo" | "settings-photo" => settings = Settings { theme: "dark".into(), ..board.settings().clone() },
         _ => settings.theme = "dark".into(),
     }
 

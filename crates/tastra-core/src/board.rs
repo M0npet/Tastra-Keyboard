@@ -281,6 +281,9 @@ pub struct Board {
     sounds: Vec<&'static str>,
     /// Places a key preview covered: drawn again under it.
     areas: Vec<Rect>,
+    /// Where pictures for the background are looked for (the user's
+    /// pictures folder when `None`).
+    pub pictures_folder: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -500,7 +503,14 @@ impl Board {
 
     /// The personal dictionary and the shortcuts, for the settings.
     fn lists(&self) -> Lists {
-        Lists { can_play_sound: self.can_play_sound, words: self.engine.lexicon.user_words(), shortcuts: self.shortcuts.list() }
+        let folder = self.pictures_folder.clone().unwrap_or_else(crate::settings::pictures_folder);
+        Lists {
+            can_play_sound: self.can_play_sound,
+            pictures: crate::settings::picture_files(&folder),
+            pictures_folder: folder.display().to_string(),
+            words: self.engine.lexicon.user_words(),
+            shortcuts: self.shortcuts.list(),
+        }
     }
 
     /// The word entry, while a word is being added.
@@ -785,6 +795,18 @@ impl Board {
                 self.apply_settings(settings);
                 self.settings_changed = true;
                 self.sounds.push("click"); // the new volume is heard
+            }
+            Outcome::Photo(at) => {
+                let mut settings = self.settings.clone();
+                settings.theme_image = match at {
+                    Some(at) => self.lists().pictures.get(at).map(|path| crate::settings::file_url(path)).unwrap_or_default(),
+                    None => String::new(),
+                };
+                if !settings.theme_image.is_empty() {
+                    settings.theme_gradient.clear(); // one background at a time
+                }
+                self.apply_settings(settings);
+                self.settings_changed = true;
             }
             Outcome::Remove { shortcut, at } => {
                 let lists = self.lists();
@@ -3632,5 +3654,39 @@ mod feedback_tests {
         b.apply_settings(Settings { key_popups: false, ..b.settings().clone() });
         b.down(0, rect.x + 5.0, rect.y + 5.0, 0);
         assert!(b.preview().is_none());
+    }
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_from_the_folder_goes_behind_the_keys() {
+        let dir = std::env::temp_dir().join(format!("tastra-board-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Urlaub 1.png"), b"x").unwrap();
+        let mut b = Board { pictures_folder: Some(dir.clone()), ..Board::default() };
+        b.apply_settings(Settings { theme_gradient: "ocean".into(), ui_language: "en".into(), ..Settings::default() });
+        b.resize(1707, Metrics::LANDSCAPE);
+        b.open_settings();
+        let photos = b.settings_screen().unwrap().rows.iter().find_map(|row| match &row.kind {
+            settings_screen::RowKind::Photos(photos) => Some(photos.clone()),
+            _ => None,
+        });
+        let photos = photos.unwrap();
+        assert_eq!(photos.len(), 2, "None and the picture");
+        assert!(photos[0].chosen && photos[0].path.is_none());
+        b.screen_outcome(Outcome::Photo(Some(0)));
+        assert_eq!(b.settings().theme_image, crate::settings::file_url(&dir.join("Urlaub 1.png")));
+        assert!(b.settings().theme_gradient.is_empty(), "one background at a time");
+        assert!(b.take_settings_changed());
+        let rows = &b.settings_screen().unwrap().rows;
+        assert!(rows.iter().any(|row| row.kind == settings_screen::RowKind::Setting(Item::PhotoBrightness)));
+        b.screen_outcome(Outcome::Activate(Item::PhotoBrightness, settings_screen::Side::Plus));
+        assert_eq!(b.settings().theme_image_dim, 20);
+        b.screen_outcome(Outcome::Photo(None));
+        assert!(b.settings().theme_image.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

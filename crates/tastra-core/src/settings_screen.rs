@@ -52,6 +52,7 @@ pub enum Item {
     KeyPopups,
     KeySound,
     KeySoundVolume,
+    PhotoBrightness,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +63,8 @@ pub enum RowKind {
     Label,
     /// Words or shortcuts side by side, each removed with a tap.
     Chips(Vec<ListChip>),
+    /// "None" and the pictures for the background, side by side.
+    Photos(Vec<PhotoChip>),
     /// The version and the licence.
     Footer,
 }
@@ -95,12 +98,27 @@ pub struct ListChip {
     pub at: usize,
 }
 
+/// A choice of background picture (`path` `None`: no picture).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotoChip {
+    pub path: Option<std::path::PathBuf>,
+    /// Place in the list, before scrolling (y from the list's top).
+    pub rect: Rect,
+    /// The picture behind the keys now.
+    pub chosen: bool,
+    /// "None" in the interface language (for `path` `None`).
+    pub label: String,
+}
+
 /// What the screen shows besides the settings: the dictionary section's
 /// lists, and whether sounds can be played.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lists {
     /// The backend can play the key sounds.
     pub can_play_sound: bool,
+    /// Pictures for the background, and the folder they are from.
+    pub pictures: Vec<std::path::PathBuf>,
+    pub pictures_folder: String,
     /// The personal dictionary.
     pub words: Vec<String>,
     /// "shortcut = expansion".
@@ -164,6 +182,9 @@ pub enum Outcome {
         shortcut: bool,
         at: usize,
     },
+    /// A background picture was chosen: its place in `Lists::pictures`, or
+    /// `None` for no picture.
+    Photo(Option<usize>),
 }
 
 /// Which half of a stepper was touched.
@@ -346,6 +367,60 @@ impl SettingsScreen {
             .find(|(name, _, _)| *name == settings.theme_gradient)
             .map(|(_, top, bottom)| (top.to_string(), bottom.to_string()));
         setting(&mut rows, &mut y, Item::ThemeGradient, t.tr("Gradients").into(), Value::Gradient(gradient, t.tr("None").into()), false);
+        // Gboard "My themes": a picture of one's own, from the pictures folder.
+        let label_h = section_h;
+        rows.push(Row {
+            kind: RowKind::Label,
+            label: t.tr("Background photo").into(),
+            value: Value::None,
+            y,
+            h: label_h,
+            button: None,
+            dimmed: false,
+        });
+        y += label_h;
+        let chosen = crate::settings::url_path(&settings.theme_image);
+        let (photo_w, photo_h, gap) = if portrait { (110.0, 62.0, 10.0) } else { (96.0, 54.0, 10.0) };
+        let (start, end) = (left + 16.0, right);
+        let (mut x, mut line) = (start, 0.0);
+        let mut photos = Vec::new();
+        let entries = std::iter::once(None).chain(lists.pictures.iter().cloned().map(Some));
+        for path in entries {
+            if x + photo_w > end && x > start {
+                x = start;
+                line += photo_h + gap;
+            }
+            let is_chosen = match &path {
+                Some(path) => chosen.as_ref() == Some(path),
+                None => settings.theme_image.is_empty(),
+            };
+            photos.push(PhotoChip {
+                path,
+                rect: Rect { x, y: y + gap / 2.0 + line, w: photo_w, h: photo_h },
+                chosen: is_chosen,
+                label: t.tr("None").into(),
+            });
+            x += photo_w + gap;
+        }
+        let h = line + photo_h + gap;
+        rows.push(Row { kind: RowKind::Photos(photos), label: String::new(), value: Value::None, y, h, button: None, dimmed: false });
+        y += h;
+        if lists.pictures.is_empty() {
+            rows.push(Row {
+                kind: RowKind::Label,
+                label: t.tr1("No pictures in %1", &lists.pictures_folder),
+                value: Value::None,
+                y,
+                h: label_h,
+                button: None,
+                dimmed: false,
+            });
+            y += label_h;
+        }
+        if !settings.theme_image.is_empty() {
+            let brightness = Value::Button(t.tr1("%1 %", &(100 - settings.theme_image_dim.min(100)).to_string()));
+            setting(&mut rows, &mut y, Item::PhotoBrightness, t.tr("Photo brightness").into(), brightness, false);
+        }
         setting(&mut rows, &mut y, Item::KeyBorders, t.tr("Key borders").into(), on_off(t, settings.key_borders), false);
 
         section(&mut rows, &mut y, t.tr("Text correction"));
@@ -498,6 +573,11 @@ impl SettingsScreen {
             return Outcome::Nothing;
         }
         let Some(row) = self.row_at(drag.x, drag.start_y) else { return Outcome::Nothing };
+        if let RowKind::Photos(photos) = &row.kind {
+            let list_y = drag.start_y - self.view.y + self.scroll;
+            let Some(at) = photos.iter().position(|photo| photo.rect.distance(drag.x, list_y) == 0.0) else { return Outcome::Nothing };
+            return Outcome::Photo(at.checked_sub(1)); // the first is "None"
+        }
         if let RowKind::Chips(chips) = &row.kind {
             let list_y = drag.start_y - self.view.y + self.scroll;
             return chips
@@ -566,6 +646,7 @@ pub fn activate(settings: &mut Settings, model: &Model, item: Item, side: Side) 
         Item::LanguageKey => flip(&mut settings.show_language_key),
         Item::SymbolHints => flip(&mut settings.symbol_hints),
         Item::KeyPopups => flip(&mut settings.key_popups),
+        Item::PhotoBrightness => settings.theme_image_dim = (settings.theme_image_dim + 20) % 80, // 0, 20, 40, 60 % darker
         Item::KeySound => flip(&mut settings.key_sound),
         Item::KeySoundVolume => {
             const STEPS: [u32; 4] = [15, 35, 60, 100];
@@ -709,6 +790,8 @@ mod tests {
         let mut s = screen(&settings);
         let lists = Lists {
             can_play_sound: false,
+            pictures: Vec::new(),
+            pictures_folder: String::new(),
             words: (0..30).map(|n| format!("word{n}")).collect(),
             shortcuts: vec!["omw = on my way".into()],
         };

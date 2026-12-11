@@ -41,6 +41,40 @@ impl Renderer {
                         scale,
                     );
                 }
+                RowKind::Photos(photos) => {
+                    for choice in photos {
+                        let r = tastra_core::geometry::Rect { y: top + choice.rect.y, ..choice.rect };
+                        if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, 8.0) {
+                            pixmap.fill_path(&shape, &paint(theme.key), FillRule::Winding, to_pixels, None);
+                        }
+                        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                        match &choice.path {
+                            Some(path) => {
+                                let (w, h) = ((r.w * scale).round() as u32, (r.h * scale).round() as u32);
+                                if let (Some(picture), Some(shape)) =
+                                    (self.photo_thumbnail(path, w, h), rounded_rect(r.x, r.y, r.w, r.h, 8.0))
+                                {
+                                    let place = Transform::from_scale(1.0 / scale, 1.0 / scale).post_translate(r.x, r.y);
+                                    let shader = tiny_skia::Pattern::new(
+                                        picture.as_ref().as_ref(),
+                                        tiny_skia::SpreadMode::Pad,
+                                        tiny_skia::FilterQuality::Nearest,
+                                        1.0,
+                                        place,
+                                    );
+                                    let fill = Paint { shader, anti_alias: true, ..Paint::default() };
+                                    pixmap.fill_path(&shape, &fill, FillRule::Winding, to_pixels, None);
+                                }
+                            }
+                            None => self.text_at(pixmap, &choice.label, font_size * 0.56, cx, cy, r.w - 12.0, true, theme.text, scale),
+                        }
+                        if choice.chosen {
+                            if let Some(border) = crate::ring(r.x, r.y, r.w, r.h, 8.0, 3.0) {
+                                pixmap.fill_path(&border, &paint(theme.accent), FillRule::EvenOdd, to_pixels, None);
+                            }
+                        }
+                    }
+                }
                 RowKind::Chips(chips) => {
                     for chip in chips {
                         let r = tastra_core::geometry::Rect { y: top + chip.rect.y, ..chip.rect };

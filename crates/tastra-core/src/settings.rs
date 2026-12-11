@@ -492,3 +492,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The `file://` URL the Qt version keeps a picture as (`QUrl::toString`:
+/// spaces and letters as they are; `%`, `#` and `?` escaped).
+pub fn file_url(path: &std::path::Path) -> String {
+    let mut url = String::from("file://");
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '%' => url.push_str("%25"),
+            '#' => url.push_str("%23"),
+            '?' => url.push_str("%3F"),
+            c => url.push(c),
+        }
+    }
+    url
+}
+
+/// The file a `file://` URL (or a plain path) names.
+pub fn url_path(url: &str) -> Option<std::path::PathBuf> {
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[at], bytes.get(at + 1).and_then(|b| hex(*b)), bytes.get(at + 2).and_then(|b| hex(*b))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                at += 1;
+            }
+        }
+    }
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(out).into())
+}
+
+/// The user's pictures folder: `XDG_PICTURES_DIR` of `user-dirs.dirs`, else
+/// `~/Pictures` (as Qt's `PicturesLocation`).
+pub fn pictures_folder() -> std::path::PathBuf {
+    let env = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from).filter(|path| path.is_absolute());
+    let home = env("HOME").unwrap_or_default();
+    let config = env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+    for line in dirs.lines() {
+        let Some(value) = line.trim().strip_prefix("XDG_PICTURES_DIR=") else { continue };
+        let value = value.trim().trim_matches('"');
+        let path = match value.strip_prefix("$HOME") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => std::path::PathBuf::from(value),
+        };
+        if path.is_absolute() && path != home {
+            return path;
+        }
+    }
+    home.join("Pictures")
+}
+
+/// Pictures for the background, newest first, at most 30 (the Qt
+/// version's): JPEG and PNG.
+pub fn picture_files(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            [".jpg", ".jpeg", ".png"].iter().any(|kind| name.ends_with(kind))
+        })
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            Some((meta.modified().unwrap_or(std::time::UNIX_EPOCH), entry.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().take(30).map(|(_, path)| path).collect()
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn urls_and_paths() {
+        let path = std::path::Path::new("/home/mk/Bilder/Urlaub 100% #1.jpg");
+        let url = file_url(path);
+        assert_eq!(url, "file:///home/mk/Bilder/Urlaub 100%25 %231.jpg");
+        assert_eq!(url_path(&url).as_deref(), Some(path));
+        assert_eq!(url_path("file:///home/mk/%D0%A4%D0%BE%D1%82%D0%BE.png").unwrap(), std::path::Path::new("/home/mk/Фото.png"));
+        assert_eq!(url_path(""), None);
+    }
+
+    #[test]
+    fn pictures_newest_first() {
+        let dir = std::env::temp_dir().join(format!("tastra-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.jpg", "b.PNG", "c.txt", "d.webp"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let old = std::fs::File::options().write(true).open(dir.join("a.jpg")).unwrap();
+        old.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000)).unwrap();
+        let names: Vec<_> = picture_files(&dir).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(names, ["b.PNG", "a.jpg"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
