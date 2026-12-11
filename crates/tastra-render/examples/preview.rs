@@ -9,7 +9,7 @@
 //! the emoji key and an emoji suggested for "pizza"), `editing` (the text-editing
 //! panel), `image-chip` (a fresh `$CLIP_PNG` in the strip), `toolbar` (every
 //! toolbar button), `morse` (the Morse layout with "•—" keyed),
-//! `key-preview` ("e" held), `photo` and `settings-photo` (pictures from
+//! `key-preview` ("e" held), `resize` (the resize frame), `photo` and `settings-photo` (pictures from
 //! `$PICTURES`), `word-entry` (adding a word), `settings-dictionary` (the personal dictionary and shortcuts); `typing` shows ••• after the words. Emoji from
 //! `$EMOJI_TEST` (an emoji-test.txt) or the system's.
 
@@ -161,6 +161,7 @@ fn main() {
                 board.up(0, 0);
             }
         }
+        "resize" => board.toggle_resize(),
         "word-entry" => {
             board.start_word_entry();
             for key in ["o", "l", "d", "e", "n"] {

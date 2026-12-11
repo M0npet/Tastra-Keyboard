@@ -171,7 +171,11 @@ of 2700 valid words per language none changed; glides read 87.1 %.
   `libjpeg-turbo`) loaded with `dlopen`, at the smallest eighth that
   covers the panel; the picture is cut to fill it once and kept.
 
-Not yet: voice, resize.
+- Resize (the toolbar's ⇕, in it by default as in the Qt version): a
+  frame over the keys; dragging its top bar changes the key size, Reset
+  goes back to 100 %, ✓ closes it.
+
+Not yet: voice and voice commands.
 
 ## How it stays light
 

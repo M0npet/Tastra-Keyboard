@@ -225,6 +225,37 @@ impl Renderer {
         self.strip(&mut pixmap, board, scale);
         self.preview(&mut pixmap, board, scale);
         self.popup(&mut pixmap, board, scale);
+        if let Some(resize) = board.resize_frame() {
+            self.resize_frame(&mut pixmap, board, resize, scale);
+        }
+    }
+
+    /// Gboard "Resize": the frame over the keys, its bar, Reset and ✓.
+    fn resize_frame(&self, pixmap: &mut PixmapMut, board: &Board, resize: &tastra_core::board::Resize, scale: f32) {
+        let Some(placement) = board.placement() else { return };
+        let (theme, font_size) = (&self.theme, placement.metrics.font_size);
+        let to_pixels = Transform::from_scale(scale, scale);
+        let f = resize.frame;
+        if let Some(veil) = Rect::from_xywh(f.x, f.y, f.w, f.h) {
+            pixmap.fill_rect(veil, &paint(theme.background.with_alpha(0.82)), to_pixels, None);
+        }
+        if let Some(border) = ring(f.x, f.y, f.w, f.h, 0.0, 2.0) {
+            pixmap.fill_path(&border, &paint(theme.accent), FillRule::EvenOdd, to_pixels, None);
+        }
+        let b = resize.bar;
+        if let Some(bar) = rounded_rect(b.x, b.y, b.w, b.h, 4.0) {
+            pixmap.fill_path(&bar, &paint(theme.accent), FillRule::Winding, to_pixels, None);
+        }
+        let hint_y = b.y + b.h + 14.0 + font_size * 0.35;
+        self.text_at(pixmap, &resize.hint, font_size * 0.62, f.x + f.w / 2.0, hint_y, f.w - 32.0, true, theme.text, scale);
+        for (r, label, fill, ink) in
+            [(resize.reset, resize.reset_label.as_str(), theme.key, theme.text), (resize.done, "\u{2713}", theme.accent, theme.background)]
+        {
+            if let Some(shape) = rounded_rect(r.x, r.y, r.w, r.h, 12.0) {
+                pixmap.fill_path(&shape, &paint(fill), FillRule::Winding, to_pixels, None);
+            }
+            self.text_at(pixmap, label, font_size * 0.62, r.x + r.w / 2.0, r.y + r.h / 2.0, r.w - 12.0, true, ink, scale);
+        }
     }
 
     /// Draws a place of the keyboard again (where a key preview was): the
@@ -236,6 +267,7 @@ impl Renderer {
             || board.emoji_panel().is_some()
             || board.clipboard_panel().is_some()
             || board.editing_panel().is_some()
+            || board.resize_frame().is_some()
         {
             return None;
         }
@@ -524,6 +556,7 @@ impl Renderer {
             || board.emoji_panel().is_some()
             || board.clipboard_panel().is_some()
             || board.editing_panel().is_some()
+            || board.resize_frame().is_some()
         {
             return None;
         }

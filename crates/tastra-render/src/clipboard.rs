@@ -159,6 +159,7 @@ impl Renderer {
                 "text-editing" => "↔",
                 "settings" => "⚙",
                 "one-handed" => "✋",
+                "resize" => "⇕",
                 "more" => "•••",
                 "less" => "‹",
                 _ => "•",

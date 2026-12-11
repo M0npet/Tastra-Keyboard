@@ -73,6 +73,14 @@ struct Held {
     delete_slide: Option<(f32, usize)>,
 }
 
+/// Where a touch is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Down,
+    Move,
+    Up,
+}
+
 /// A glided path is kept up to this many points.
 const GLIDE_POINTS: usize = 1200;
 
@@ -105,6 +113,28 @@ pub struct EmojiSearch {
     /// The field with the query.
     pub field: Rect,
     pub results: Vec<(String, Rect)>,
+}
+
+/// Gboard "Resize" (the toolbar's ⇕): a frame over the keys whose top bar
+/// is dragged to make them taller or lower (the Qt version's).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resize {
+    /// The frame: the keys' place below the strip.
+    pub frame: Rect,
+    /// The bar to drag, and the band of the frame's top where a drag starts.
+    pub bar: Rect,
+    pub band: Rect,
+    /// "Drag the bar to change the height".
+    pub hint: String,
+    /// "Reset" (key size 100 %) and ✓ (done).
+    pub reset: Rect,
+    pub reset_label: String,
+    pub done: Rect,
+    /// A finger dragging: its pointer, its distance from the panel's
+    /// bottom and the key size when it came down.
+    drag: Option<(i32, f32, f32)>,
+    /// A finger on Reset (false) or ✓ (true).
+    held: Option<(i32, bool)>,
 }
 
 /// Gboard "add word" (Settings → Dictionary → Add word): the word, then an
@@ -179,10 +209,10 @@ pub struct Tool {
 const FRESH_CLIPBOARD_MS: u64 = 60 * 1000;
 
 /// The toolbar's buttons this version has, in the Qt version's order.
-const TOOLS: [&str; 5] = ["clipboard", "emoji", "text-editing", "settings", "one-handed"];
+const TOOLS: [&str; 6] = ["clipboard", "emoji", "text-editing", "resize", "one-handed", "settings"];
 /// The toolbar without a choice in the settings (the gear opens the
 /// settings already).
-const DEFAULT_TOOLS: [&str; 3] = ["clipboard", "emoji", "text-editing"];
+const DEFAULT_TOOLS: [&str; 4] = ["clipboard", "emoji", "text-editing", "resize"];
 
 /// What the field and the compositor let the keyboard do beyond typing.
 #[derive(Clone, Debug, Default)]
@@ -284,6 +314,7 @@ pub struct Board {
     /// Where pictures for the background are looked for (the user's
     /// pictures folder when `None`).
     pub pictures_folder: Option<std::path::PathBuf>,
+    resize: Option<Resize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -366,6 +397,9 @@ impl Board {
             }
             if self.word_entry.is_some() {
                 self.layout_word_entry();
+            }
+            if self.resize.is_some() {
+                self.layout_resize();
             }
         }
     }
@@ -606,6 +640,110 @@ impl Board {
     /// The emoji search or the word entry takes what is typed.
     fn inline_field(&self) -> bool {
         self.emoji_search.is_some() || self.word_entry.is_some()
+    }
+
+    /// The resize frame, while the keyboard's height is being changed.
+    pub fn resize_frame(&self) -> Option<&Resize> {
+        self.resize.as_ref()
+    }
+
+    /// The toolbar's ⇕: the resize frame over the keys, or away again.
+    pub fn toggle_resize(&mut self) {
+        if self.resize.take().is_none() {
+            self.cancel();
+            self.close_emoji();
+            self.close_clipboard();
+            self.close_editing();
+            self.resize = Some(Resize {
+                frame: Rect::default(),
+                bar: Rect::default(),
+                band: Rect::default(),
+                hint: String::new(),
+                reset: Rect::default(),
+                reset_label: String::new(),
+                done: Rect::default(),
+                drag: None,
+                held: None,
+            });
+            self.layout_resize();
+        }
+        self.redraw_all();
+    }
+
+    fn layout_resize(&mut self) {
+        let (Some(placement), Some((left, width))) = (&self.placement, self.column()) else { return };
+        let m = &placement.metrics;
+        let texts = Texts::new(i18n::resolve(&self.settings.ui_language));
+        let portrait = self.portrait();
+        let Some(resize) = &mut self.resize else { return };
+        let frame = Rect { x: 0.0, y: m.strip_height, w: placement.width as f32, h: placement.height as f32 - m.strip_height };
+        resize.frame = frame;
+        resize.bar = Rect { x: frame.x + frame.w / 2.0 - 48.0, y: frame.y + 10.0, w: 96.0, h: 8.0 };
+        resize.band = Rect { x: frame.x, y: frame.y, w: frame.w, h: 56.0_f32.max(m.key_height) };
+        resize.hint = texts.tr("Drag the bar to change the height").to_string();
+        resize.reset_label = texts.tr("Reset").to_string();
+        let (button_w, button_h) = (if portrait { 150.0 } else { 130.0 }, m.key_height * 0.8);
+        let (cx, cy) = (left + width / 2.0, (frame.y + frame.h / 2.0).max(resize.band.y + resize.band.h + button_h / 2.0));
+        resize.reset = Rect { x: cx - 8.0 - button_w, y: cy - button_h / 2.0, w: button_w, h: button_h };
+        resize.done = Rect { x: cx + 8.0, y: cy - button_h / 2.0, w: button_w, h: button_h };
+    }
+
+    /// A touch on the resize frame; true when it was one (nothing under
+    /// the frame reacts).
+    fn resize_touch(&mut self, pointer: i32, x: f32, y: f32, phase: Phase) -> bool {
+        let Some(resize) = &mut self.resize else { return false };
+        let height = self.placement.as_ref().map_or(0.0, |p| p.height as f32);
+        let rows = self.model.layout().height_rows.max(1) as f32;
+        match phase {
+            Phase::Down => {
+                if y < resize.frame.y {
+                    return false; // the strip works as before
+                }
+                if resize.reset.distance(x, y) == 0.0 || resize.done.distance(x, y) == 0.0 {
+                    resize.held = Some((pointer, resize.done.distance(x, y) == 0.0));
+                } else if resize.band.distance(x, y) == 0.0 {
+                    resize.drag = Some((pointer, height - y, self.settings.key_scale));
+                }
+                true
+            }
+            Phase::Move => {
+                let Some((_, start, start_scale)) = resize.drag.filter(|(held, _, _)| *held == pointer) else {
+                    return resize.held.is_some_and(|(held, _)| held == pointer);
+                };
+                // The keys grow or shrink by what the finger moved, measured
+                // from the bottom edge, which KWin keeps fixed.
+                let key_height = self.base_metrics.map_or(58.0, |m| m.key_height) * start_scale;
+                let grown = key_height + (height - y - start) / rows;
+                let scale = (start_scale * grown / key_height * 100.0).round() / 100.0;
+                self.set_key_scale(scale);
+                true
+            }
+            Phase::Up => {
+                if resize.drag.take_if(|(held, _, _)| *held == pointer).is_some() {
+                    return true;
+                }
+                let Some((_, done)) = resize.held.take_if(|(held, _)| *held == pointer) else { return false };
+                if done {
+                    self.resize = None;
+                    self.redraw_all();
+                } else {
+                    self.set_key_scale(1.0);
+                }
+                true
+            }
+        }
+    }
+
+    /// The "Key size" setting (0.75–1.40), as the settings screen changes it.
+    fn set_key_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(0.75, 1.40);
+        if (scale - self.settings.key_scale).abs() < 0.001 {
+            return;
+        }
+        let mut settings = self.settings.clone();
+        settings.key_scale = scale;
+        self.apply_settings(settings);
+        self.settings_changed = true;
     }
 
     pub fn close_settings(&mut self) {
@@ -1649,6 +1787,9 @@ impl Board {
             self.held_tool = Some((pointer, at));
             return;
         }
+        if self.resize_touch(pointer, x, y, Phase::Down) {
+            return;
+        }
         let strip = self.placement.as_ref().map_or(0.0, |p| p.metrics.strip_height);
         if let Some(entry) = self.word_entry.as_ref().filter(|_| y < strip) {
             let (close, confirm) = (entry.close.distance(x, y) < 8.0, entry.confirm.distance(x, y) < 8.0);
@@ -1722,6 +1863,9 @@ impl Board {
         if let Some(panel) = &mut self.editing_panel {
             let outcome = panel.moved(pointer, x, y);
             return self.editing_outcome(outcome);
+        }
+        if self.resize_touch(pointer, x, y, Phase::Move) {
+            return;
         }
         if self.held_gear == Some(pointer) && self.gear().is_none_or(|gear| gear.distance(x, y) > 10.0) {
             self.held_gear = None;
@@ -1814,8 +1958,15 @@ impl Board {
                 Some("text-editing") => self.open_editing(),
                 Some("settings") => self.open_settings(),
                 Some("one-handed") => self.comma_action(2),
+                Some("resize") => {
+                    self.update_chips();
+                    self.toggle_resize()
+                }
                 _ => self.update_chips(),
             };
+        }
+        if self.resize_touch(pointer, 0.0, 0.0, Phase::Up) {
+            return;
         }
         if let Some((_, confirm)) = self.held_entry.take_if(|(held, _)| *held == pointer) {
             return if confirm { self.confirm_word_entry() } else { self.stop_word_entry() };
@@ -1909,6 +2060,10 @@ impl Board {
         self.held_gear = None;
         self.held_search = None;
         self.held_entry = None;
+        if let Some(resize) = &mut self.resize {
+            resize.drag = None;
+            resize.held = None;
+        }
         if let Some(screen) = &mut self.screen {
             screen.cancel();
         }
@@ -2276,7 +2431,7 @@ impl Board {
         self.close_clipboard();
         self.close_editing();
         self.stop_emoji_search();
-        if self.word_entry.take().is_some() {
+        if self.word_entry.take().is_some() || self.resize.take().is_some() {
             self.redraw_all();
         }
         self.engine.remember_composition_before_deactivation();
@@ -3124,7 +3279,7 @@ mod clipboard_tests {
     fn the_toolbar_opens_the_clipboard() {
         let mut b = board();
         let tools: Vec<_> = b.tools().iter().map(|tool| tool.id).collect();
-        assert_eq!(tools, ["clipboard", "emoji", "text-editing"]);
+        assert_eq!(tools, ["clipboard", "emoji", "text-editing", "resize"]);
         let clip = b.tools()[0].rect;
         tap(&mut b, mid(clip), 0);
         let panel = b.clipboard_panel().expect("open");
@@ -3277,7 +3432,7 @@ mod clipboard_tests {
         tap(&mut b, mid(more), 10);
         assert!(b.chips().is_empty());
         let tools: Vec<_> = b.tools().iter().map(|tool| tool.id).collect();
-        assert_eq!(tools, ["less", "clipboard", "emoji", "text-editing"]);
+        assert_eq!(tools, ["less", "clipboard", "emoji", "text-editing", "resize"]);
         let less = b.tools()[0].rect;
         tap(&mut b, mid(less), 20);
         assert!(!b.chips().is_empty(), "the words are back");
@@ -3688,5 +3843,46 @@ mod photo_tests {
         b.screen_outcome(Outcome::Photo(None));
         assert!(b.settings().theme_image.is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    fn mid(r: Rect) -> (f32, f32) {
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn the_frame_drags_the_height_and_takes_the_touches() {
+        let mut b = Board::default();
+        b.resize(1707, Metrics::LANDSCAPE);
+        b.new_field();
+        let tool = b.tools().iter().find(|tool| tool.id == "resize").expect("⇕ is in the toolbar").rect;
+        b.down(0, mid(tool).0, mid(tool).1, 0);
+        b.up(0, 0);
+        let frame = b.resize_frame().unwrap().clone();
+        assert_eq!(b.take_dirty(), Dirty::All);
+        // Keys under the frame do nothing.
+        let q = b.placement().unwrap().keys[0].rect;
+        b.down(0, mid(q).0, mid(q).1, 10);
+        b.up(0, 10);
+        assert!(b.take_outputs().is_empty());
+        // Dragging the bar 40 px up makes the four rows 10 px taller each.
+        let start = mid(frame.bar);
+        b.down(0, start.0, start.1, 20);
+        b.moved(0, start.0, start.1 - 40.0, 30);
+        b.up(0, 30);
+        assert!((b.settings().key_scale - (58.0 + 10.0) / 58.0).abs() < 0.011, "{}", b.settings().key_scale);
+        assert!(b.take_settings_changed());
+        assert_eq!(b.take_dirty(), Dirty::Resize);
+        let (reset, done) = (mid(b.resize_frame().unwrap().reset), mid(b.resize_frame().unwrap().done));
+        b.down(0, reset.0, reset.1, 40);
+        b.up(0, 40);
+        assert_eq!(b.settings().key_scale, 1.0);
+        b.down(0, done.0, done.1, 50);
+        b.up(0, 50);
+        assert!(b.resize_frame().is_none());
     }
 }
